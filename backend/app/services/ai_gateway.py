@@ -1,0 +1,922 @@
+"""内置 AI 对话。
+
+调用链：
+
+    消息进来 → 场景/事件过滤 → 频控 → 每日上限 → 余额预检
+             → 拼上下文 → 上游 /chat/completions → 扣额度 → 写明细 → 返回文本
+
+和插件版的三个本质区别：
+
+1. **没有用户自填 Key**：密钥在 ``ai_models`` 里加密存着，用户不需要也不该知道；
+2. **上下文只在进程内**：30 分钟 TTL、最多 5000 个会话。重启即丢——
+   对话类场景可以接受，为它引入 Redis 现阶段不值得；
+3. **每次调用都记账**：扣了多少折合 token 写进 ``ai_usage_logs``，用户能自己查。
+
+设计取舍：**先出结果，后扣费**。上游失败不能收费，所以扣减发生在调用返回之后；
+余额预检只是为了避免「白调一次再发现没钱」，不是准确判断——真正的守卫在
+``ai_credits.try_consume`` 的一条原子 UPDATE 里。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections import OrderedDict
+from datetime import datetime
+from typing import Any
+
+import httpx
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.crypto import decrypt_secret
+from app.core.events import is_replyable
+from app.models.ai_chat import AIModel, AIUsageLog, BotAIConfig
+from app.services import ai_credits
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "BLOCKED_FALLBACK",
+    "answer",
+    "load_config",
+    "load_filters",
+    "load_model",
+    "preview",
+    "reset_runtime_state",
+    "scan",
+    "scan_blocked",
+    "stream_answer",
+    "stream_complete",
+    "stream_preview",
+    "system_text",
+]
+
+#: 回复命中拦截词时的默认替换话术（机器人可以用 blocked_text 覆盖）
+BLOCKED_FALLBACK = (
+    "⚠️ 内容涉及违规，已被安全策略拦截。本次对话已正常计费，请调整提问后重试。"
+)
+
+#: 命中替换类词时，跟在回复末尾的说明（让用户知道内容被处理过，不是模型抽风）
+WARN_TAIL = "\n\n（部分内容涉及敏感词，已按安全策略处理）"
+
+# ---------------------------------------------------------------- 进程内状态
+
+#: 每分钟频控窗口
+_RATE_WINDOW = 60.0
+_RATE: dict[int, list[float]] = {}
+
+#: 多轮上下文：key → (最后活跃时间, 消息列表)
+_HISTORY: "OrderedDict[str, tuple[float, list[dict]]]" = OrderedDict()
+_HISTORY_TTL = 30 * 60
+_HISTORY_MAX_KEYS = 5000
+
+
+def reset_runtime_state() -> None:
+    """清空进程内的频控与上下文（测试用）。"""
+    _RATE.clear()
+    _HISTORY.clear()
+
+
+def _too_fast(bot_id: int, limit_per_minute: int) -> bool:
+    """滑动窗口限流。超限时不消耗计数，避免「被限流还把窗口撑满」。"""
+    now = time.monotonic()
+    bucket = _RATE.setdefault(bot_id, [])
+    cutoff = now - _RATE_WINDOW
+    while bucket and bucket[0] < cutoff:
+        bucket.pop(0)
+    if len(bucket) >= limit_per_minute:
+        return True
+    bucket.append(now)
+    return False
+
+
+def _hkey(bot_id: int, scene: str, openid: str | None) -> str:
+    return f"{bot_id}:{scene}:{openid or ''}"
+
+
+def _history_of(key: str, turns: int) -> list[dict]:
+    if turns <= 0:
+        return []
+    item = _HISTORY.get(key)
+    if item is None:
+        return []
+    stamp, messages = item
+    if time.monotonic() - stamp > _HISTORY_TTL:
+        _HISTORY.pop(key, None)
+        return []
+    _HISTORY.move_to_end(key)
+    return messages[-(turns * 2):]
+
+
+def _remember(key: str, question: str, answer: str, turns: int) -> None:
+    if turns <= 0:
+        return
+    item = _HISTORY.get(key)
+    messages = item[1] if item else []
+    messages.append({"role": "user", "content": question})
+    messages.append({"role": "assistant", "content": answer})
+    # 只留最近 turns 轮，防止长会话把上下文撑爆
+    if len(messages) > turns * 2:
+        messages = messages[-(turns * 2):]
+    _HISTORY[key] = (time.monotonic(), messages)
+    _HISTORY.move_to_end(key)
+    while len(_HISTORY) > _HISTORY_MAX_KEYS:
+        _HISTORY.popitem(last=False)
+
+
+# ---------------------------------------------------------------- 配置与模型
+
+
+async def load_config(session: AsyncSession, bot_id: int) -> BotAIConfig | None:
+    return (
+        await session.execute(
+            select(BotAIConfig).where(BotAIConfig.bot_id == bot_id)
+        )
+    ).scalar_one_or_none()
+
+
+async def load_model(session: AsyncSession, code: str | None) -> AIModel | None:
+    """按 code 取模型；没指定或该模型下架了，就用第一个启用的。"""
+    if code:
+        row = (
+            await session.execute(
+                select(AIModel).where(
+                    AIModel.code == code, AIModel.enabled.is_(True)
+                )
+            )
+        ).scalar_one_or_none()
+        if row is not None:
+            return row
+    return (
+        await session.execute(
+            select(AIModel)
+            .where(AIModel.enabled.is_(True))
+            .order_by(AIModel.sort_order.asc(), AIModel.id.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+def system_text(cfg: BotAIConfig) -> str:
+    """把「人设 + 简易知识」拼成系统提示词。
+
+    知识部分刻意写成「资料里没有就说不知道」，比单纯贴资料少很多编造。
+    """
+    parts: list[str] = []
+    prompt = (cfg.system_prompt or "").strip()
+    if prompt:
+        parts.append(prompt)
+    knowledge = (cfg.knowledge or "").strip()
+    if knowledge:
+        parts.append(
+            "以下资料是你回答的依据，优先使用；资料里没有的内容直接说明不清楚，"
+            "不要编造具体数字、链接、时间。\n\n" + knowledge
+        )
+    if not parts:
+        parts.append(
+            "你是一个乐于助人的聊天助手。回答简洁、准确、口语化，不要长篇大论。"
+        )
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------- 风险控制
+
+
+async def load_filters(session: AsyncSession, bot_id: int) -> dict:
+    """一次性把平台词和机器人词读进内存。
+
+    流式回复要逐块扫描，每块查一次库的话，18 块就是 18 次往返，
+    既拖慢输出又浪费连接池 —— 所以进来一次就够了。
+    """
+    from app.models.keyword import KeywordFilter
+    from app.models.ops import GlobalFilter
+
+    global_rows = (
+        await session.execute(
+            select(GlobalFilter).where(GlobalFilter.enabled.is_(True))
+        )
+    ).scalars().all()
+    bot_rows = (
+        await session.execute(
+            select(KeywordFilter).where(
+                KeywordFilter.bot_id == bot_id, KeywordFilter.enabled.is_(True)
+            )
+        )
+    ).scalars().all()
+
+    def norm(rows, prefer: str) -> list[dict]:
+        out = []
+        for r in rows:
+            if not r.word:
+                continue
+            action = getattr(r.action, "value", r.action) or prefer
+            out.append(
+                {
+                    "word": r.word,
+                    "action": "replace" if str(action).lower() == "replace" else "block",
+                    "replacement": getattr(r, "replacement", None),
+                }
+            )
+        return out
+
+    return {
+        "global": norm(global_rows, "block"),
+        "bot": norm(bot_rows, "block"),
+    }
+
+
+def scan_blocked(text: str, filters: dict) -> str | None:
+    """流式途中只判「会不会被拦」——替换类词留到最后一片统一处理。
+
+    返回命中的原因，没命中返回 None。中途只判 block 是因为：
+    一发现要拦就得立刻刹车，不能等整段生成完（那时已经吐出半截了）。
+    """
+    if not text:
+        return None
+    for row in filters.get("global", []):
+        if row["action"] == "block" and row["word"] in text:
+            return f"命中平台拦截词「{row['word']}」"
+    for row in filters.get("bot", []):
+        if row["action"] == "block" and row["word"] in text:
+            return f"命中机器人拦截词「{row['word']}」"
+    return None
+
+
+def scan(text: str, filters: dict) -> tuple[str, str, str | None]:
+    """对 **AI 生成的回复** 做一遍敏感词检查。
+
+    返回 ``(处理后的文本, risk_level, reason)``：
+
+    - ``blocked``：命中拦截词，文本返回空串，调用方要换成兜底话术；
+    - ``warn``：命中替换类词，文本已被替换；
+    - ``none``：没命中。
+    """
+    if not text:
+        return text, "none", None
+
+    level = "none"
+    reason: str | None = None
+
+    for row in filters.get("global", []):
+        if row["word"] not in text:
+            continue
+        if row["action"] == "replace" and row.get("replacement") is not None:
+            text = text.replace(row["word"], row["replacement"] or "")
+            level = "warn"
+            reason = f"命中平台词「{row['word']}」，已替换"
+            continue
+        return "", "blocked", f"命中平台拦截词「{row['word']}」"
+
+    for row in filters.get("bot", []):
+        if row["word"] not in text:
+            continue
+        if row["action"] == "block":
+            return "", "blocked", f"命中机器人拦截词「{row['word']}」"
+        text = text.replace(row["word"], row.get("replacement") or "***")
+        level = "warn"
+        reason = f"命中机器人屏蔽词「{row['word']}」，已替换"
+
+    return text, level, reason
+
+
+# ---------------------------------------------------------------- 上游调用
+
+
+async def _complete(
+    model: AIModel, messages: list[dict], cfg: BotAIConfig
+) -> tuple[bool, str, int, int]:
+    """调一次 OpenAI 兼容接口，返回 ``(成功?, 文本或错误, 输入 token, 输出 token)``。"""
+    api_key = decrypt_secret(model.api_key or "")
+    if not api_key:
+        return False, "平台未配置该模型的密钥", 0, 0
+
+    base = (model.base_url or "").rstrip("/")
+    if not base:
+        return False, "模型未配置 base_url", 0, 0
+    url = base if base.endswith("/chat/completions") else base + "/chat/completions"
+
+    max_tokens = int(cfg.max_tokens or model.max_tokens or 800)
+    temperature = float(cfg.temperature if cfg.temperature is not None else 0.7)
+
+    payload = {
+        "model": model.upstream_model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": max(0.0, min(2.0, temperature)),
+        "stream": False,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=float(model.timeout_seconds or 25),
+            trust_env=settings.HTTP_TRUST_ENV,
+        ) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+    except Exception as exc:  # noqa: BLE001 - 网络异常不能冒到分发链路
+        return False, f"上游连接失败：{type(exc).__name__}", 0, 0
+
+    if resp.status_code >= 400:
+        return False, f"上游返回 {resp.status_code}：{resp.text[:200]}", 0, 0
+
+    try:
+        body = resp.json()
+    except ValueError:
+        return False, "上游返回的不是 JSON", 0, 0
+
+    choices = body.get("choices") or []
+    if not choices:
+        return False, "上游没有返回任何结果", 0, 0
+
+    first = choices[0]
+    message = first.get("message") or {}
+    finish = first.get("finish_reason") or ""
+    text = (message.get("content") or "").strip()
+
+    usage = body.get("usage") or {}
+    tokens_in = int(usage.get("prompt_tokens") or 0)
+    tokens_out = int(usage.get("completion_tokens") or 0)
+
+    if not text:
+        # 推理模型的 reasoning token 也占输出预算，预算给小了正文就是空的。
+        # 这种情况必须说清楚，否则用户只会看到「AI 不可用」而不知道调什么。
+        detail = usage.get("completion_tokens_details") or {}
+        reasoning = int(detail.get("reasoning_tokens") or 0)
+        if reasoning > 0 or finish == "length":
+            return (
+                False,
+                f"输出预算被推理占满（reasoning {reasoning} / 共 {tokens_out}，"
+                f"finish={finish or '?'}）：把「单次回复上限」调到 1200 以上",
+                tokens_in,
+                tokens_out,
+            )
+        return False, "上游返回了空内容", tokens_in, tokens_out
+
+    # 有些中转站不回 usage，按字符数粗略估（中文约 2 字符/token）
+    if tokens_in <= 0:
+        tokens_in = max(
+            1,
+            sum(len(str(m.get("content") or "")) for m in messages) // 2,
+        )
+    if tokens_out <= 0:
+        tokens_out = max(1, len(text) // 2)
+
+    return True, text, tokens_in, tokens_out
+
+
+# ---------------------------------------------------------------- 用量统计
+
+
+async def _calls_today(
+    session: AsyncSession, bot_id: int, asker: str | None
+) -> int:
+    if not asker:
+        return 0
+    since = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    value = (
+        await session.execute(
+            select(func.count())
+            .select_from(AIUsageLog)
+            .where(
+                AIUsageLog.bot_id == bot_id,
+                AIUsageLog.asker == asker,
+                AIUsageLog.created_at >= since,
+            )
+        )
+    ).scalar()
+    return int(value or 0)
+
+
+# ---------------------------------------------------------------- 主入口
+
+
+async def answer(
+    session: AsyncSession, bot: Any, msg: Any
+) -> tuple[str, str] | None:
+    """分发链里调用。返回 ``(kind, content)`` 或 ``None``（表示不处理）。
+
+    返回元组而不是 ``Reply``，是为了避免 ``dispatcher`` 与本模块互相 import。
+    """
+    cfg = await load_config(session, bot.id)
+    if cfg is None or not cfg.enabled:
+        return None
+
+    # 群消息不 @ 机器人时 QQ 侧不会给「可回复」事件，这里再兜一层：
+    # 通知类事件（入群、成员变动）不该触发对话，否则会莫名其妙刷屏。
+    if not is_replyable(msg.event_type):
+        return None
+
+    scenes = [s.strip() for s in (cfg.scenes or "").split(",") if s.strip()]
+    if scenes and msg.scene not in scenes:
+        return None
+
+    content = (msg.content or "").strip()
+    if not content:
+        return None
+    limit_chars = int(cfg.max_input_chars or 500)
+    if len(content) > limit_chars:
+        content = content[:limit_chars]
+
+    model = await load_model(session, cfg.model_code)
+    if model is None:
+        logger.warning("机器人 %s 开启 AI 但平台上没有任何启用的模型", bot.id)
+        return None
+
+    per_minute = int(cfg.per_bot_minute or 0)
+    if per_minute > 0 and _too_fast(bot.id, per_minute):
+        # 静默跳过：限流时出声反而会放大刷屏
+        logger.info("机器人 %s 触发每分钟 AI 频控", bot.id)
+        return None
+
+    daily = int(cfg.per_user_daily or 0)
+    used_today = await _calls_today(session, bot.id, msg.user_openid)
+    if daily > 0 and used_today >= daily:
+        return (
+            "text",
+            cfg.fallback or "今天的对话次数用完啦，明天再来找我吧。",
+        )
+
+    balance = await ai_credits.balance_of(session, bot.user_id)
+    if balance <= 0:
+        return (
+            "text",
+            "AI 助手的额度已经用完，需要机主在「账户 → AI 额度」里充值后才能继续使用。",
+        )
+
+    key = _hkey(bot.id, msg.scene, msg.user_openid or msg.group_openid)
+    turns = int(cfg.context_turns or 0)
+    history = _history_of(key, turns)
+
+    messages: list[dict] = [
+        {"role": "system", "content": system_text(cfg)},
+        *history,
+        {"role": "user", "content": content},
+    ]
+
+    started = time.perf_counter()
+    ok, result, tokens_in, tokens_out = await _complete(model, messages, cfg)
+    latency = int((time.perf_counter() - started) * 1000)
+
+    if not ok:
+        ai_credits.log_usage(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            event_id=msg.event_id,
+            scene=msg.scene,
+            model_code=model.code,
+            tokens_in=0,
+            tokens_out=0,
+            cost_tokens=0,
+            latency_ms=latency,
+            ok=False,
+            error=result,
+            asker=msg.user_openid,
+        )
+        logger.warning("机器人 %s 调用 AI 失败：%s", bot.id, result)
+        return ("text", cfg.error_text or "AI 暂时不可用，稍等一下再试。")
+
+    weight = int(model.output_weight or 3)
+    cost = max(1, tokens_in + tokens_out * weight)
+
+    consumed, remaining = await ai_credits.try_consume(
+        session,
+        bot.user_id,
+        cost,
+        description=f"机器人「{bot.remark or bot.bot_name or bot.id}」调用 {model.name}",
+    )
+
+    # 风险控制：AI 生成的内容同样要过一遍敏感词。
+    # 入站已经过滤过一次，但模型自己「说」出来的东西没人管过 —— 这才是最危险的。
+    filters = await load_filters(session, bot.id)
+    cleaned, risk_level, risk_reason = scan(result, filters)
+    if risk_level == "blocked":
+        # 拦截照样计费：模型已经把 token 烧完了，成本客观存在
+        final_text = (cfg.blocked_text or BLOCKED_FALLBACK).strip()
+    elif risk_level == "warn":
+        final_text = cleaned + WARN_TAIL
+    else:
+        final_text = cleaned
+
+    ai_credits.log_usage(
+        session,
+        user_id=bot.user_id,
+        bot_id=bot.id,
+        event_id=msg.event_id,
+        scene=msg.scene,
+        model_code=model.code,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        cost_tokens=cost if consumed else 0,
+        latency_ms=latency,
+        ok=consumed,
+        error=None if consumed else "额度不足，未扣费",
+        asker=msg.user_openid,
+        question=content,
+        answer=final_text,
+        risk_level=risk_level,
+        risk_reason=risk_reason,
+        streamed=False,
+    )
+
+    if not consumed:
+        return (
+            "text",
+            "AI 助手的额度刚刚被用完，需要机主充值后才能继续使用。",
+        )
+
+    # 上下文记清理后的正文：提示尾巴和替换标记别喂回模型
+    _remember(key, content, cleaned, turns)
+
+    # 群里第一次说话时带一句招呼，后面的连续对话不再重复
+    greeting = (cfg.greeting or "").strip()
+    if greeting and not history:
+        final_text = f"{greeting}\n{final_text}"
+
+    logger.info(
+        "机器人 %s AI 回复完成：%s tokens（折合 %s），余额 %s",
+        bot.id,
+        tokens_in + tokens_out,
+        cost,
+        remaining,
+    )
+    return ("text", final_text)
+
+
+async def preview(
+    session: AsyncSession, bot: Any, text: str
+) -> dict:
+    """控制台「试跑」：真调一次上游，但**不扣额度、不写上下文**。
+
+    平台承担试跑成本，换用户敢放心调 prompt。频率由路由层限。
+    """
+    cfg = await load_config(session, bot.id)
+    if cfg is None:
+        return {"ok": False, "error": "这台机器人还没配置 AI 对话", "answer": ""}
+
+    model = await load_model(session, cfg.model_code)
+    if model is None:
+        return {"ok": False, "error": "平台上没有启用的模型", "answer": ""}
+
+    messages = [
+        {"role": "system", "content": system_text(cfg)},
+        {"role": "user", "content": (text or "").strip()[: int(cfg.max_input_chars or 500)]},
+    ]
+    started = time.perf_counter()
+    ok, result, tokens_in, tokens_out = await _complete(model, messages, cfg)
+    latency = int((time.perf_counter() - started) * 1000)
+
+    weight = int(model.output_weight or 3)
+    return {
+        "ok": ok,
+        "answer": result if ok else "",
+        "error": "" if ok else result,
+        "model": model.name,
+        "model_code": model.code,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "cost_tokens": max(1, tokens_in + tokens_out * weight) if ok else 0,
+        "latency_ms": latency,
+        "system_prompt": messages[0]["content"],
+    }
+
+
+# ---------------------------------------------------------------- 流式
+
+#: 流式事件类型：
+#:   ("delta", 文本增量)
+#:   ("done",  (tokens_in, tokens_out, 完整文本))
+#:   ("error", 错误说明)
+StreamEvent = tuple[str, Any]
+
+
+async def stream_complete(
+    model: AIModel, messages: list[dict], cfg: BotAIConfig
+):
+    """流式调用上游，逐块产出文本增量。
+
+    自己解 SSE 而不是引 openai SDK：只多几行，还能兼容那些不规范的转发站
+    （有的不发 `[DONE]`、有的把 usage 放在最后一块、有的用 `data:` 不带空格）。
+    """
+    api_key = decrypt_secret(model.api_key or "")
+    if not api_key:
+        yield ("error", "平台未配置该模型的密钥")
+        return
+
+    base = (model.base_url or "").rstrip("/")
+    if not base:
+        yield ("error", "模型未配置 base_url")
+        return
+    url = base if base.endswith("/chat/completions") else base + "/chat/completions"
+
+    payload = {
+        "model": model.upstream_model,
+        "messages": messages,
+        "max_tokens": int(cfg.max_tokens or model.max_tokens or 800),
+        "temperature": max(
+            0.0,
+            min(
+                2.0,
+                float(cfg.temperature if cfg.temperature is not None else 0.7),
+            ),
+        ),
+        "stream": True,
+        # 让上游在最后一块里带上 usage，省去自己估算
+        "stream_options": {"include_usage": True},
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+
+    collected: list[str] = []
+    tokens_in = 0
+    tokens_out = 0
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=float(model.timeout_seconds or 60),
+            trust_env=settings.HTTP_TRUST_ENV,
+        ) as client:
+            async with client.stream(
+                "POST", url, json=payload, headers=headers
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = await resp.aread()
+                    snippet = body[:200].decode("utf-8", "replace")
+                    yield ("error", f"上游返回 {resp.status_code}：{snippet}")
+                    return
+
+                async for raw in resp.aiter_lines():
+                    line = (raw or "").strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    chunk = line[5:].strip()
+                    if chunk == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(chunk)
+                    except ValueError:
+                        continue
+
+                    usage = obj.get("usage") or {}
+                    if usage:
+                        tokens_in = int(usage.get("prompt_tokens") or tokens_in)
+                        tokens_out = int(usage.get("completion_tokens") or tokens_out)
+
+                    for choice in obj.get("choices") or []:
+                        piece = (choice.get("delta") or {}).get("content")
+                        if piece:
+                            collected.append(piece)
+                            yield ("delta", piece)
+    except Exception as exc:  # noqa: BLE001 - 网络异常不能冒到调用方
+        yield ("error", f"上游连接失败：{type(exc).__name__}")
+        return
+
+    text = "".join(collected).strip()
+    if not text:
+        yield ("error", "上游没有返回任何内容")
+        return
+
+    if tokens_in <= 0:
+        tokens_in = max(
+            1, sum(len(str(m.get("content") or "")) for m in messages) // 2
+        )
+    if tokens_out <= 0:
+        tokens_out = max(1, len(text) // 2)
+
+    yield ("done", (tokens_in, tokens_out, text))
+
+
+async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
+    """流式版 ``answer()``：检查与计费完全一致，只是逐块产出。
+
+    产出事件：
+      ("delta", 文本增量)
+      ("done",  (tokens_in, tokens_out, 完整文本))
+      ("fallback", 兜底话术)   —— 额度不足 / 超日限
+      ("error", 错误说明)
+      ("skip", None)           —— 不该处理（未开启、场景不符、被频控）
+    """
+    cfg = await load_config(session, bot.id)
+    if cfg is None or not cfg.enabled:
+        yield ("skip", None)
+        return
+    if not is_replyable(msg.event_type):
+        yield ("skip", None)
+        return
+
+    scenes = [s.strip() for s in (cfg.scenes or "").split(",") if s.strip()]
+    if scenes and msg.scene not in scenes:
+        yield ("skip", None)
+        return
+
+    content = (msg.content or "").strip()
+    if not content:
+        yield ("skip", None)
+        return
+    limit_chars = int(cfg.max_input_chars or 500)
+    if len(content) > limit_chars:
+        content = content[:limit_chars]
+
+    model = await load_model(session, cfg.model_code)
+    if model is None:
+        yield ("skip", None)
+        return
+
+    per_minute = int(cfg.per_bot_minute or 0)
+    if per_minute > 0 and _too_fast(bot.id, per_minute):
+        yield ("skip", None)
+        return
+
+    daily = int(cfg.per_user_daily or 0)
+    used_today = await _calls_today(session, bot.id, msg.user_openid)
+    if daily > 0 and used_today >= daily:
+        yield ("fallback", cfg.fallback or "今天的对话次数用完啦，明天再来找我吧。")
+        return
+
+    if await ai_credits.balance_of(session, bot.user_id) <= 0:
+        yield (
+            "fallback",
+            "AI 助手的额度已经用完，需要机主在「账户 → AI 额度」里充值后才能继续使用。",
+        )
+        return
+
+    key = _hkey(bot.id, msg.scene, msg.user_openid or msg.group_openid)
+    turns = int(cfg.context_turns or 0)
+    messages: list[dict] = [
+        {"role": "system", "content": system_text(cfg)},
+        *_history_of(key, turns),
+        {"role": "user", "content": content},
+    ]
+
+    started = time.perf_counter()
+    collected: list[str] = []
+    tokens_in = 0
+    tokens_out = 0
+    # 词表进内存：流式要逐块扫，每块查库撑不住
+    filters = await load_filters(session, bot.id)
+    risk_level = "none"
+    risk_reason: str | None = None
+
+    async for kind, data in stream_complete(model, messages, cfg):
+        if kind == "delta":
+            collected.append(data)
+            so_far = "".join(collected)
+            # 边生成边判拦截：等整段生成完再拦，半截脏话已经发出去了
+            hit = scan_blocked(so_far, filters)
+            if hit:
+                # 拦截也要计费：模型已经把 token 生成了，上游成本不会因为平台拦下就退回。
+                # 这里拿不到上游 usage（流式要等最后的 chunk 才给），按已有内容估算。
+                latency = int((time.perf_counter() - started) * 1000)
+                est_in = max(
+                    1,
+                    sum(len(str(m.get("content") or "")) for m in messages) // 2,
+                )
+                est_out = max(1, len(so_far) // 2)
+                weight_ = int(model.output_weight or 3)
+                est_cost = max(1, est_in + est_out * weight_)
+                consumed_hit, _ = await ai_credits.try_consume(
+                    session,
+                    bot.user_id,
+                    est_cost,
+                    description=(
+                        f"机器人「{bot.remark or bot.bot_name or bot.id}」"
+                        f"流式调用命中拦截（{model.name}）"
+                    ),
+                )
+                ai_credits.log_usage(
+                    session,
+                    user_id=bot.user_id,
+                    bot_id=bot.id,
+                    event_id=msg.event_id,
+                    scene=msg.scene,
+                    model_code=model.code,
+                    tokens_in=est_in,
+                    tokens_out=est_out,
+                    cost_tokens=est_cost if consumed_hit else 0,
+                    latency_ms=latency,
+                    ok=consumed_hit,
+                    error=None if consumed_hit else "额度不足，未扣费",
+                    asker=msg.user_openid,
+                    question=content,
+                    # 记下**实际生成到这里**的内容，这就是审计要看的
+                    answer=so_far[:4000],
+                    risk_level="blocked",
+                    risk_reason=hit,
+                    streamed=True,
+                )
+                yield ("blocked", hit)
+                return
+            yield ("delta", data)
+        elif kind == "done":
+            tokens_in, tokens_out, _full = data
+        else:  # error
+            latency = int((time.perf_counter() - started) * 1000)
+            ai_credits.log_usage(
+                session,
+                user_id=bot.user_id,
+                bot_id=bot.id,
+                event_id=msg.event_id,
+                scene=msg.scene,
+                model_code=model.code,
+                tokens_in=0,
+                tokens_out=0,
+                cost_tokens=0,
+                latency_ms=latency,
+                ok=False,
+                error=str(data),
+                asker=msg.user_openid,
+                question=content,
+                streamed=True,
+            )
+            yield ("error", str(data))
+            return
+
+    raw_text = "".join(collected).strip()
+    if not raw_text:
+        yield ("error", "上游没有返回任何内容")
+        return
+
+    # 收尾统一处理替换类词：中途只判 block，替换放最后一片（replace 模式会覆盖前面的原样）
+    scanned, risk_level, risk_reason = scan(raw_text, filters)
+    if risk_level == "blocked":
+        final_text = (cfg.blocked_text or BLOCKED_FALLBACK).strip()
+        remember_text = ""
+    elif risk_level == "warn":
+        # 替换过的内容照样发，但末尾说明一句（不然用户以为模型自己抽风）
+        final_text = scanned + WARN_TAIL
+        remember_text = scanned
+    else:
+        final_text = scanned
+        remember_text = scanned
+
+    latency = int((time.perf_counter() - started) * 1000)
+    weight = int(model.output_weight or 3)
+    cost = max(1, tokens_in + tokens_out * weight)
+
+    consumed, _remaining = await ai_credits.try_consume(
+        session,
+        bot.user_id,
+        cost,
+        description=f"机器人「{bot.remark or bot.bot_name or bot.id}」流式调用 {model.name}",
+    )
+
+    ai_credits.log_usage(
+        session,
+        user_id=bot.user_id,
+        bot_id=bot.id,
+        event_id=msg.event_id,
+        scene=msg.scene,
+        model_code=model.code,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        cost_tokens=cost if consumed else 0,
+        latency_ms=latency,
+        ok=consumed,
+        error=None if consumed else "额度不足，未扣费",
+        asker=msg.user_openid,
+        question=content,
+        answer=final_text,
+        risk_level=risk_level,
+        risk_reason=risk_reason,
+        streamed=True,
+    )
+
+    if not consumed:
+        yield ("fallback", "AI 助手的额度刚刚用完，需要机主充值后才能继续使用。")
+        return
+
+    _remember(key, content, remember_text, turns)
+    yield ("done", (tokens_in, tokens_out, final_text))
+
+
+async def stream_preview(session: AsyncSession, bot: Any, text: str):
+    """试跑流式版：真调上游，**不扣额度、不写上下文**。"""
+    cfg = await load_config(session, bot.id)
+    if cfg is None:
+        yield ("error", "这台机器人还没配置 AI 对话")
+        return
+
+    model = await load_model(session, cfg.model_code)
+    if model is None:
+        yield ("error", "平台上没有启用的模型")
+        return
+
+    messages = [
+        {"role": "system", "content": system_text(cfg)},
+        {
+            "role": "user",
+            "content": (text or "").strip()[: int(cfg.max_input_chars or 500)],
+        },
+    ]
+    async for event in stream_complete(model, messages, cfg):
+        yield event

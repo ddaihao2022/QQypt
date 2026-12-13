@@ -1,0 +1,1 @@
+{"id": "e2e-plugin-87edc3", "name": "E2E 插件", "version": "1.0.0", "runtime": "process", "entry": "main.py", "description": "全流程测试用", "triggers": {"commands": ["/ping", "/e2e"]}}

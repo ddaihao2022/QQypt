@@ -1,0 +1,35 @@
+{
+  "id": "weather",
+  "name": "天气助手",
+  "version": "1.0.1",
+  "runtime": "process",
+  "entry": "main.py",
+  "timeout": 20,
+  "description": "零配置查天气：/天气 北京 出当前天气 + 未来 3 天，/天气 上海 5 看 5 天。数据来自 Open-Meteo（免费公开接口，不需要 key），按城市缓存 10 分钟。",
+  "permissions": [
+    "message.read",
+    "message.send"
+  ],
+  "triggers": {
+    "commands": [
+      "/天气",
+      "/weather",
+      "/气温"
+    ],
+    "keywords": [
+      "天气"
+    ],
+    "category": "tool"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "note": {
+        "type": "string",
+        "title": "说明（无需配置）",
+        "description": "这个插件不需要任何 key，装上就能用；这一项只是占位",
+        "default": "装上即用"
+      }
+    }
+  }
+}

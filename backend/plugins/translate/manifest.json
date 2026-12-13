@@ -1,0 +1,60 @@
+{
+  "id": "translate",
+  "name": "翻译助手",
+  "version": "1.0.1",
+  "runtime": "process",
+  "entry": "main.py",
+  "timeout": 25,
+  "description": "群里直接翻译：/翻译 你好世界（中文↔英文自动判断），也能 /翻译 日文 xxx 指定语言。走 OpenAI 兼容接口，默认接易发云中心，填个 key 就能用；不注入人设，只做翻译这一件事。",
+  "permissions": [
+    "message.read",
+    "message.send"
+  ],
+  "triggers": {
+    "commands": [
+      "/翻译",
+      "/trans",
+      "/translate",
+      "/译"
+    ],
+    "category": "ai"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "api_key": {
+        "type": "string",
+        "title": "接口密钥（必填）",
+        "description": "在 ai.38yun.cn 控制台「令牌」里创建；换成别家 OpenAI 兼容服务也可以",
+        "default": ""
+      },
+      "api_base": {
+        "type": "string",
+        "title": "接口地址",
+        "description": "默认 https://ai.38yun.cn（带不带 /v1 都行）",
+        "default": "https://ai.38yun.cn"
+      },
+      "model": {
+        "type": "string",
+        "title": "模型",
+        "description": "默认用易发云免费池里实测能跑的那个；也行填 gpt-5.5 / deepseek-v4-flash 等",
+        "default": "nvidia/nemotron-3-ultra-550b-a55b",
+        "x-options": {
+          "endpoints": [
+            {
+              "when": "api_key",
+              "url": "{api_base}/v1/models",
+              "auth": "Bearer {api_key}",
+              "items": "data[].id"
+            },
+            {
+              "url": "{api_base}/api/pricing",
+              "items": "data[].model_name"
+            }
+          ],
+          "limit": 300
+        }
+      }
+    }
+  }
+}

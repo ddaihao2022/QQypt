@@ -1,0 +1,54 @@
+{
+  "id": "toolbox",
+  "name": "实用工具箱",
+  "version": "1.0.1",
+  "runtime": "process",
+  "entry": "main.py",
+  "timeout": 15,
+  "description": "零配置的群聊小工具集合：IP 归属地、各时区时间、掷骰子、随机选一个、base64 编解码、md5/sha256 摘要、UUID、随机密码、ping。除 /ip 外全部本地计算，断网也能用。",
+  "permissions": [
+    "message.read",
+    "message.send"
+  ],
+  "triggers": {
+    "commands": [
+      "/ip",
+      "/时间",
+      "/time",
+      "/roll",
+      "/骰子",
+      "/dice",
+      "/choose",
+      "/选",
+      "/pick",
+      "/base64",
+      "/b64",
+      "/unbase64",
+      "/md5",
+      "/sha256",
+      "/uuid",
+      "/guid",
+      "/密码",
+      "/password",
+      "/ping",
+      "/help",
+      "/帮助",
+      "/工具"
+    ],
+    "keywords": [
+      "ping"
+    ],
+    "category": "tool"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "note": {
+        "type": "string",
+        "title": "说明（无需配置）",
+        "description": "这个插件没有必填配置，装上就能用；这一项只是占位，随便填",
+        "default": "装上即用"
+      }
+    }
+  }
+}

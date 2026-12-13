@@ -1,0 +1,130 @@
+{
+  "id": "yifayun-ai-chat",
+  "name": "易发云 AI 助手",
+  "version": "1.3.3",
+  "runtime": "process",
+  "entry": "main.py",
+  "description": "正常 AI 对话的 QQ 机器人插件：任何 @ 它的话都原样发给 OpenAI 兼容接口，不注入任何 system / 人设。接的是易发云中心（ai.38yun.cn），填一个 Key 就能用，也能改成任意 OpenAI 兼容中转站；另带 /模型 /价格 /接入 等站点快捷命令。",
+  "permissions": [
+    "message.read",
+    "message.send"
+  ],
+  "timeout": 25,
+  "triggers": {
+    "all_messages": true,
+    "category": "ai"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "api_key": {
+        "type": "string",
+        "title": "接口密钥（API Key）—— 必填",
+        "description": "只填这一项就能用。在 ai.38yun.cn 控制台「令牌」里创建后粘贴进来；留空则机器人只会回答站点介绍，不会聊天",
+        "default": ""
+      },
+      "api_base": {
+        "type": "string",
+        "title": "接口地址（默认易发云，可换别家中转站）",
+        "description": "OpenAI 兼容地址，带不带 /v1 都行。保持默认 https://ai.38yun.cn 即走易发云官方站",
+        "default": "https://ai.38yun.cn"
+      },
+      "model": {
+        "type": "string",
+        "title": "对话模型（填完 Key 后从下拉里选）",
+        "description": "下拉列表是拿你的 Key 向站点实时拉的；拉不到也能直接手填。默认 nvidia/nemotron-3-ultra-550b-a55b（免费池，零成本）",
+        "default": "nvidia/nemotron-3-ultra-550b-a55b",
+        "x-options": {
+          "endpoints": [
+            {
+              "when": "api_key",
+              "url": "{api_base}/v1/models",
+              "auth": "Bearer {api_key}",
+              "items": "data[].id"
+            },
+            {
+              "url": "{api_base}/api/pricing",
+              "items": "data[].model_name"
+            }
+          ],
+          "limit": 300
+        }
+      },
+      "promo_mode": {
+        "type": "string",
+        "title": "推广尾巴模式（默认不带）",
+        "description": "off = 回复里不带推广（默认）；smart = 首次对话/每 N 轮/聊到模型接口价格时带一句；always = 每条都带。改成 off/smart/always 之一后保存即生效",
+        "default": "off"
+      },
+      "promo_every": {
+        "type": "number",
+        "title": "推广间隔（轮）",
+        "description": "smart 模式下每隔多少轮带一次推广尾巴",
+        "default": 3
+      },
+      "max_turns": {
+        "type": "number",
+        "title": "上下文轮数",
+        "description": "记住最近多少轮问答，越多越贵也越连贯；默认 6",
+        "default": 6
+      },
+      "max_reply_chars": {
+        "type": "number",
+        "title": "回复长度上限",
+        "description": "超过就截断，太长的消息 QQ 会发不出去；默认 700 字",
+        "default": 700
+      },
+      "cooldown_seconds": {
+        "type": "number",
+        "title": "同会话冷却（秒）",
+        "description": "同一个群/同一个人连发时的最小间隔，防刷；默认 4 秒，填 0 关闭",
+        "default": 4
+      },
+      "site_url": {
+        "type": "string",
+        "title": "推广落地页",
+        "description": "推广尾巴和 /注册 里给出的链接，默认带邀请跟踪的注册页",
+        "default": "https://ai.38yun.cn/register"
+      },
+      "backup_base": {
+        "type": "string",
+        "title": "备用渠道地址（可选）",
+        "description": "主渠道限流/挂掉时自动切过去。填了 backup_key 才生效；留空表示同主渠道地址",
+        "default": ""
+      },
+      "backup_key": {
+        "type": "string",
+        "title": "备用渠道密钥（可选）",
+        "description": "典型用法：主渠道走免费池，备用渠道放一个付费 key 兜底",
+        "default": ""
+      },
+      "backup_model": {
+        "type": "string",
+        "title": "备用渠道模型（可选）",
+        "description": "留空则沿用主渠道的模型名；备用站点模型叫法不同时从这里选",
+        "default": "",
+        "x-options": {
+          "endpoints": [
+            {
+              "when": "backup_key",
+              "url": "{backup_base}/v1/models",
+              "auth": "Bearer {backup_key}",
+              "items": "data[].id"
+            },
+            {
+              "when": "backup_key",
+              "url": "{backup_base}/api/pricing",
+              "items": "data[].model_name"
+            },
+            {
+              "when": "backup_key",
+              "url": "{api_base}/api/pricing",
+              "items": "data[].model_name"
+            }
+          ],
+          "limit": 300
+        }
+      }
+    }
+  }
+}

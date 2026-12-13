@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ypt-plugin-sdk"
+version = "1.0.0"
+description = "QQ 机器人分发平台的插件 SDK：写插件不用再手搓 stdio 协议"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "ypt" }]
+keywords = ["qq", "bot", "plugin", "sdk"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+# 零运行时依赖：SDK 只用标准库，插件环境不需要额外装东西
+dependencies = []
+
+[project.urls]
+Documentation = "https://github.com/your-org/ypt/blob/main/docs/PLUGIN_SDK.md"
+
+[tool.setuptools]
+packages = ["ypt_plugin"]

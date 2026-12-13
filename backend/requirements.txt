@@ -1,0 +1,42 @@
+# FastAPI 核心
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+python-multipart>=0.0.6
+
+# 数据库
+# 一定要带 [asyncio]：它会把 greenlet 一起装上。只写 sqlalchemy 的话，
+# 本机可能因为别的包顺手装了 greenlet 而看不出来，容器里会直接 ImportError：
+#   "The SQLAlchemy asyncio module requires that the Python 'greenlet' library is installed"
+sqlalchemy[asyncio]>=2.0.25
+alembic>=1.13.1
+# PostgreSQL 异步驱动。**只用 PG**：
+# SQLite 是单写者模型，写入量大时全库串行，且没有连接池，已被彻底移除。
+asyncpg>=0.29.0
+
+# 认证
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4
+# bcrypt 4.1+ 与 passlib 1.7 的 __about__ 探测不兼容，钉在 4.0.x
+bcrypt>=4.0,<4.1
+email-validator>=2.1.0
+
+# HTTP 客户端
+httpx>=0.26.0
+aiohttp>=3.9.1
+
+# WebSocket 接入（QQ 网关）
+websockets>=12.0
+
+# 凭据加密 + QQ 回调 Ed25519 验签
+cryptography>=42.0.0
+
+# 配置管理
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+python-dotenv>=1.0.0
+
+# 二维码（插件/邀请链接展示用）
+qrcode[pil]>=7.4.2
+
+# 工具
+python-dateutil>=2.8.2

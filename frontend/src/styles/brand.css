@@ -1,0 +1,478 @@
+/**
+ * QBot 品牌底座样式。
+ *
+ * 只放 token 表达不了的东西：底色层次、网格背景、焦点环、滚动条、排版细节。
+ * Ant 组件本身的形状/配色在 brand-theme.js 里通过 ConfigProvider 注入。
+ *
+ * 兼容层：老页面（36 个）里写着 var(--apple-*)，这里把同名变量指到品牌 token，
+ * 所以一次换色全站生效，不用逐页改。新代码请直接用 --brand-*。
+ */
+
+:root {
+  /* ---------------- 品牌色板（brand kit） ---------------- */
+  --brand-blue: #146bff;
+  --brand-blue-hover: #3d82ff;
+  --brand-blue-soft: #e8f0ff;
+  --brand-lime: #c9ff3d;
+  --brand-lime-soft: #eeffcc;
+  --brand-cloud: #f4f7fb;
+  --brand-ink: #111827;
+
+  /* ---------------- 语义 token ---------------- */
+  --brand-bg: var(--brand-cloud);
+  --brand-surface: #ffffff;
+  --brand-surface-muted: #f7fafe;
+  --brand-border: #e3e8f0;
+  --brand-border-soft: #edf1f7;
+  --brand-text: var(--brand-ink);
+  --brand-text-secondary: #5b6472;
+  --brand-text-tertiary: #8a93a3;
+  --brand-focus: rgba(20, 107, 255, 0.24);
+
+  --brand-radius-card: 20px;
+  --brand-radius-control: 12px;
+  --brand-radius-pill: 999px;
+  --brand-shadow-card: 0 1px 2px rgba(17, 24, 39, 0.03), 0 10px 26px rgba(17, 24, 39, 0.05);
+  --brand-shadow-hover: 0 4px 12px rgba(17, 24, 39, 0.06), 0 20px 44px rgba(17, 24, 39, 0.1);
+  --brand-ease: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* ---------------- 兼容别名：旧页面仍在用 --apple-* ---------------- */
+  --apple-bg: var(--brand-bg);
+  --apple-surface: var(--brand-surface);
+  --apple-surface-muted: var(--brand-surface-muted);
+  --apple-border: var(--brand-border);
+  --apple-text: var(--brand-text);
+  --apple-text-secondary: var(--brand-text-secondary);
+  --apple-text-tertiary: var(--brand-text-tertiary);
+  --apple-blue: var(--brand-blue);
+  --apple-blue-soft: var(--brand-blue-soft);
+  --apple-focus: var(--brand-focus);
+  --apple-radius-card: var(--brand-radius-card);
+  --apple-radius-control: var(--brand-radius-control);
+  --apple-shadow-card: var(--brand-shadow-card);
+  --apple-shadow-hover: var(--brand-shadow-hover);
+  --apple-ease: var(--brand-ease);
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  background: var(--brand-bg);
+  color: var(--brand-text);
+  /* 不引外链字体：国内访问 Google Fonts 会卡住，优先用系统里的 Noto Sans SC / 苹方 / 雅黑 */
+  font-family: 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    'Helvetica Neue', Inter, Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.5715;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: var(--brand-lime);
+  color: var(--brand-ink);
+}
+
+:where(a, button, input, select, textarea, summary, [role='button'], [role='tab']):focus-visible {
+  outline: 2px solid var(--brand-blue);
+  outline-offset: 3px;
+}
+
+/* ---------------------------------------------------------------- 排版 */
+
+h1, h2, h3, h4 {
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--brand-text);
+}
+
+h1 { font-size: 28px; line-height: 1.18; letter-spacing: -0.04em; }
+h2 { font-size: 20px; line-height: 1.25; }
+h3 { font-size: 16px; }
+
+/* 数字用等宽字形，表格里同比对齐更好看 */
+code,
+pre,
+.brand-mono,
+.apple-mono,
+.ant-statistic-content,
+.ant-table-cell .mono {
+  font-variant-numeric: tabular-nums;
+}
+
+code,
+pre {
+  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+}
+
+/* 品牌网格：用于登录页/通知条这类需要一点纹理的地方 */
+.brand-grid {
+  background-image:
+    linear-gradient(rgba(17, 24, 39, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(17, 24, 39, 0.045) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: linear-gradient(to right, black, transparent 82%);
+  -webkit-mask-image: linear-gradient(to right, black, transparent 82%);
+}
+
+/* ---------------------------------------------------------------- 卡片 */
+
+.ant-card {
+  border: 1px solid var(--brand-border-soft) !important;
+  box-shadow: var(--brand-shadow-card);
+  transition: box-shadow 0.3s var(--brand-ease), transform 0.3s var(--brand-ease);
+}
+
+/* 只有可点击的卡片才抬起来，普通内容卡保持安静 */
+.ant-card-hoverable:hover {
+  box-shadow: var(--brand-shadow-hover);
+  transform: translateY(-2px);
+  border-color: #d7e0ee !important;
+}
+
+.ant-card-head {
+  border-bottom: 1px solid var(--brand-border-soft) !important;
+  color: var(--brand-text);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+/* ---------------------------------------------------------------- 表格 */
+
+.ant-table-wrapper .ant-table {
+  border-radius: 16px;
+}
+
+.ant-table-thead > tr > th {
+  font-weight: 600 !important;
+  font-size: 12.5px;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  border-bottom: 1px solid var(--brand-border-soft) !important;
+}
+
+.ant-table-tbody > tr > td {
+  border-bottom: 1px solid #f2f5fa !important;
+}
+
+.ant-table-tbody > tr:last-child > td {
+  border-bottom: none !important;
+}
+
+.ant-table-tbody > tr {
+  transition: background 0.18s var(--brand-ease);
+}
+
+/* ---------------------------------------------------------------- 控件焦点 */
+
+.ant-input:focus,
+.ant-input-focused,
+.ant-input-affix-wrapper-focused,
+.ant-select-focused .ant-select-selector,
+.ant-input-number-focused,
+.ant-picker-focused {
+  box-shadow: 0 0 0 3px var(--brand-focus) !important;
+  border-color: var(--brand-blue) !important;
+}
+
+.ant-btn:focus-visible {
+  outline: 2px solid var(--brand-blue);
+  outline-offset: 3px;
+}
+
+/* ---------------------------------------------------------------- 按钮 */
+
+.ant-btn {
+  letter-spacing: -0.005em;
+}
+
+.ant-btn-primary {
+  background: var(--brand-blue);
+}
+
+.ant-btn-primary:not(:disabled):hover {
+  background: var(--brand-blue-hover) !important;
+}
+
+/* 次级按钮：白底细边，悬停时边线变深（品牌规范里的「查看详情」） */
+.ant-btn-default {
+  border-color: var(--brand-border);
+  background: #ffffff;
+}
+
+.ant-btn-default:not(:disabled):hover {
+  border-color: #c9d4e6 !important;
+  color: var(--brand-text) !important;
+  background: #fbfdff !important;
+}
+
+.ant-btn-text:not(:disabled):hover {
+  background: #f1f4fa !important;
+}
+
+/* ---------------------------------------------------------------- 菜单（浅色侧栏） */
+
+.apple-sider .ant-menu,
+.brand-sider .ant-menu {
+  background: transparent;
+  border-inline-end: none !important;
+}
+
+.apple-sider .ant-menu-item,
+.apple-sider .ant-menu-submenu-title,
+.brand-sider .ant-menu-item,
+.brand-sider .ant-menu-submenu-title {
+  font-weight: 500;
+  position: relative;
+  transition: background 0.2s var(--brand-ease), color 0.2s var(--brand-ease);
+}
+
+.apple-sider .ant-menu-item-selected,
+.brand-sider .ant-menu-item-selected {
+  font-weight: 700;
+}
+
+/* 选中项右侧留一条荧光绿信号，呼应 logo 里的那个点 */
+.brand-sider .ant-menu-item-selected::after,
+.apple-sider .ant-menu-item-selected::after {
+  content: '';
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--brand-lime);
+  transform: translateY(-50%);
+}
+
+/* ---------------------------------------------------------------- 滚动条 */
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(17, 24, 39, 0.16);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(17, 24, 39, 0.3);
+  background-clip: content-box;
+}
+
+/* ---------------------------------------------------------------- 杂项 */
+
+.ant-tag {
+  border: none;
+  font-weight: 600;
+  padding-inline: 10px;
+}
+
+.ant-tag-checkable-checked {
+  background: var(--brand-blue);
+}
+
+.ant-empty-description {
+  color: var(--brand-text-tertiary);
+}
+
+.ant-typography,
+.ant-form-item-label > label {
+  color: var(--brand-text-secondary);
+}
+
+/* 页面进入的轻微上浮，别太夸张 */
+@keyframes brand-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.brand-page,
+.apple-page {
+  animation: brand-rise 0.34s var(--brand-ease) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-page,
+  .apple-page,
+  .ant-card,
+  .ant-table-tbody > tr {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* 中国股市习惯：红涨绿跌 */
+.stock-rise {
+  color: #cf1322;
+}
+
+.stock-fall {
+  color: #3f8600;
+}
+
+/* ================================================================
+   移动端（<= 768px）
+   只做「全局兜底」：布局级改动在各页面里用 isMobile 判断，
+   这里处理 Ant Design 组件在小屏上的通用毛病。
+   ================================================================ */
+@media (max-width: 768px) {
+  /* iOS 上输入框字号 <16px 会触发页面自动放大，统一抬到 16px */
+  .ant-input,
+  .ant-input-affix-wrapper > input.ant-input,
+  .ant-select-selection-search-input,
+  .ant-input-number-input,
+  textarea.ant-input {
+    font-size: 16px !important;
+  }
+
+  /* 卡片留白收窄，一屏能多看到内容 */
+  .ant-card-body {
+    padding: 14px !important;
+  }
+  .ant-card-head {
+    padding: 0 14px !important;
+    min-height: 46px;
+  }
+  .ant-card-head-title {
+    font-size: 14px;
+  }
+  .ant-card + .ant-card {
+    margin-top: 12px;
+  }
+
+  /* 表格：字号与内边距收窄，需要时靠横向滚动（表格自带 scroll） */
+  .ant-table {
+    font-size: 12.5px;
+  }
+  .ant-table-thead > tr > th {
+    padding: 8px !important;
+    white-space: nowrap;
+  }
+  .ant-table-tbody > tr > td {
+    padding: 10px 8px !important;
+  }
+
+  /* 弹窗：贴边 + 内容区可滚动，避免底部按钮被裁掉 */
+  .ant-modal {
+    max-width: calc(100vw - 16px);
+    margin: 8px auto !important;
+    top: 8px;
+    padding-bottom: 8px;
+  }
+  .ant-modal .ant-modal-content {
+    padding: 0;
+  }
+  .ant-modal .ant-modal-header {
+    padding: 14px 16px;
+  }
+  .ant-modal .ant-modal-body {
+    padding: 14px 16px;
+    max-height: calc(100vh - 220px);
+    overflow: auto;
+  }
+
+  /* 抽屉别顶满整屏，留一点遮罩让人知道能关 */
+  .ant-drawer-content-wrapper {
+    max-width: 92vw;
+  }
+
+  .ant-descriptions-item-label {
+    width: auto !important;
+  }
+
+  /* Tabs 横向滚动，别挤成好几行 */
+  .ant-tabs-nav-wrap {
+    overflow-x: auto;
+  }
+  .ant-tabs-tab {
+    padding: 8px 0;
+  }
+
+  .ant-pagination {
+    justify-content: center;
+  }
+
+  .ant-form-item {
+    margin-bottom: 14px;
+  }
+
+  /* 长 ID / 密钥这类串在小屏上必须能断行 */
+  .mono,
+  .ant-typography code {
+    word-break: break-all;
+  }
+}
+
+/* ---------------- 手机：页面容器不许被宽表格撑宽 ---------------- */
+@media (max-width: 768px) {
+  .apple-page,
+  .stage-inner {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+  .ant-table-wrapper {
+    max-width: 100%;
+  }
+  .ant-table-content,
+  .ant-table-body {
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+@media (max-width: 768px) {
+  .ant-layout,
+  .ant-layout-content {
+    min-width: 0;
+  }
+  html,
+  body {
+    overflow-x: hidden;
+  }
+}
+
+/* 描述列表：标签列固定窄宽 + 不换行，长值自己换行 */
+@media (max-width: 768px) {
+  .ant-descriptions-bordered .ant-descriptions-item-label {
+    white-space: nowrap;
+    width: 92px;
+    min-width: 92px;
+  }
+  .ant-descriptions-item-content {
+    word-break: break-word;
+  }
+  .ant-descriptions-row > th,
+  .ant-descriptions-row > td {
+    padding: 10px !important;
+  }
+  .ant-descriptions-bordered .ant-descriptions-view {
+    border-radius: 12px;
+  }
+}

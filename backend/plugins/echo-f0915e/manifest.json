@@ -1,0 +1,1 @@
+{"id": "echo-f0915e", "name": "回声插件", "version": "1.0.0", "runtime": "process", "entry": "main.py", "description": "把你说的复述一遍", "triggers": {"commands": ["/echo"], "category": "tool"}, "config_schema": {"type": "object", "properties": {"prefix": {"type": "string", "title": "前缀"}}}}

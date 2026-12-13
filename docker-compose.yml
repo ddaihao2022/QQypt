@@ -1,0 +1,178 @@
+version: '3.8'
+
+# QQ 官方机器人分发平台
+#
+# 重要：QQ 开放平台只允许回调地址用 80 / 443 / 8080 / 8443 端口，且必须 HTTPS。
+# 所以生产环境必须通过这里的 nginx 对外，backend 不要直接暴露。
+#
+# 首次部署：
+#   1. cp .env.example .env  并填 PUBLIC_BASE_URL=https://你的域名、POSTGRES_PASSWORD
+#   2. 准备证书，放到 deploy/certs/fullchain.pem 与 deploy/certs/privkey.pem
+#   3. docker compose up -d --build
+#   4. docker compose exec backend alembic upgrade head    # 建表 / 迁移
+#
+# 本地无域名调试可以只起 postgres + backend：
+#   docker compose up postgres backend
+
+services:
+  # ---------------------------------------------------------------- 数据库
+  # 同机部署，零额外成本；内存/连接参数按「2~4 GB 内存 + 写多」调过。
+  # 需要更高可用时把这套换成云 RDS，只改 backend 的 DATABASE_URL 即可。
+  postgres:
+    image: postgres:16-alpine
+    container_name: ypt-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ypt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ypt-change-me-in-prod}
+      POSTGRES_DB: ${POSTGRES_DB:-ypt}
+      # 中文排序/大小写行为可预测
+      POSTGRES_INITDB_ARGS: "--data-checksums --encoding=UTF8"
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      # 写多场景：加大共享缓冲与 WAL，减少 checkpoint 抖动
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - effective_cache_size=1536MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - wal_compression=on
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - min_wal_size=256MB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - checkpoint_timeout=15min
+      # 并发提交时把多次 fsync 合成一次（微秒）：写多场景下能明显降 IOPS，
+      # 代价是崩溃时最多丢几十毫秒的已提交事务（日志/事件可以接受）
+      - -c
+      - commit_delay=2000
+      - -c
+      - commit_siblings=5
+      # 高频写入 + 定期清理的表特别依赖 autovacuum：让它更勤快、更早触发
+      - -c
+      - autovacuum_max_workers=3
+      - -c
+      - autovacuum_naptime=30s
+      - -c
+      - autovacuum_vacuum_scale_factor=0.05
+      - -c
+      - autovacuum_analyze_scale_factor=0.02
+      # SSD
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      # 慢查询 / autovacuum 记录，便于事后定位
+      - -c
+      - log_min_duration_statement=500
+      - -c
+      - log_autovacuum_min_duration=1000
+      - -c
+      - log_checkpoints=on
+      - -c
+      - track_io_timing=on
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - ypt
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ypt} -d ${POSTGRES_DB:-ypt}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ---------------------------------------------------------------- 后端
+  backend:
+    build: ./backend
+    container_name: ypt-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ypt}:${POSTGRES_PASSWORD:-ypt-change-me-in-prod}@postgres:5432/${POSTGRES_DB:-ypt}
+      DB_POOL_SIZE: "10"
+      DB_MAX_OVERFLOW: "20"
+      # 生产务必替换成随机值，改动后所有登录态失效
+      SECRET_KEY: ${SECRET_KEY:-change-me-please-use-a-random-32-char-string}
+      # 凭据加密主密钥（base64 的 32 字节）。换掉它会让已存的 AppSecret 全部解不开
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:-}
+      # 平台对外地址：决定生成给用户填进 QQ 后台的回调 URL
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://bot.example.com}
+      CALLBACK_PATH: /api/v1/cb
+      VERIFY_WEBHOOK_SIGNATURE: "true"
+      CORS_ORIGINS: '["https://bot.example.com"]'
+      DEBUG: "false"
+      SQL_ECHO: "false"
+      PLUGIN_DIR: /app/plugins
+      PLUGIN_TIMEOUT_SECONDS: "30"
+      # 登录安全：严格模式（验证码 + 邮箱验证）
+      AUTH_STRICT: "true"
+      REQUIRE_EMAIL_VERIFICATION: "true"
+      GEE_CAPTCHA_ENABLED: ${GEE_CAPTCHA_ENABLED:-true}
+      GEE_CAPTCHA_ID: ${GEE_CAPTCHA_ID:-}
+      GEE_CAPTCHA_KEY: ${GEE_CAPTCHA_KEY:-}
+      # 发信（163 邮箱：授权码不是登录密码）
+      SMTP_HOST: ${SMTP_HOST:-smtp.163.com}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_SSL: ${SMTP_SSL:-true}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-QBot 机器人平台}
+      # 易支付 V2 站内下单的商户私钥（只走环境变量，不进库、不回显）
+      YIPAY_MERCHANT_PRIVATE_KEY: ${YIPAY_MERCHANT_PRIVATE_KEY:-}
+      # 套餐的数量限制与极验兜底（生产 .env 里配）
+      # 快捷添加机器人：出口 IP（白名单用）与 QQ 互联（可选）
+      PUBLIC_IP: ${PUBLIC_IP:-}
+      QQCONNECT_APPID: ${QQCONNECT_APPID:-}
+      QQCONNECT_APPKEY: ${QQCONNECT_APPKEY:-}
+      PLAN_ENFORCE_LIMITS: ${PLAN_ENFORCE_LIMITS:-false}
+      CAPTCHA_FALLBACK: ${CAPTCHA_FALLBACK:-true}
+    volumes:
+      # 插件目录要持久化：上传的插件解压在这里，重启后还在
+      - ./plugins:/app/plugins
+      - ./uploads:/app/uploads
+    networks:
+      - ypt
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/').status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ---------------------------------------------------------------- 前端
+  frontend:
+    build: ./frontend
+    container_name: ypt-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_started
+    ports:
+      # 80 只做跳转，443 才是 QQ 回调真正用的端口
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/certs:/etc/nginx/certs:ro
+    networks:
+      - ypt
+
+networks:
+  ypt:
+    driver: bridge
+
+volumes:
+  pgdata:

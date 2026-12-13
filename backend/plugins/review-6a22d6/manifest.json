@@ -1,0 +1,1 @@
+{"id": "review-6a22d6", "name": "审核测试插件", "version": "1.0.0", "runtime": "process", "entry": "main.py", "description": "仅用于测试审核流程", "triggers": {"commands": ["/t"], "category": "tool"}}

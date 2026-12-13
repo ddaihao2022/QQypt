@@ -1,0 +1,1 @@
+{"id": "rate-5ea520", "name": "评分测试插件", "version": "1.0.0", "runtime": "process", "entry": "main.py", "description": "只用于评分与反馈测试", "triggers": {"commands": ["/r"], "category": "tool"}}

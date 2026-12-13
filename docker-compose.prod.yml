@@ -1,0 +1,22 @@
+# 生产覆盖：只跑 postgres + backend，前端静态由宿主 nginx 提供（80/443 已被其它站点占用）。
+#
+# 用法（在 /srv/qqbot）：
+#   sudo docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build postgres backend
+#
+# 后端只绑 127.0.0.1:8010，对外一律走宿主 nginx 的 443。
+services:
+  backend:
+    ports:
+      - "127.0.0.1:8010:8000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  postgres:
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"

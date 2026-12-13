@@ -1,0 +1,30 @@
+{
+  "id": "weather-bot",
+  "name": "天气查询",
+  "version": "1.0.0",
+  "entry": "main.py",
+  "runtime": "process",
+  "description": "输入城市名返回天气（示例插件，用的是假数据，接自己的接口即可）",
+  "permissions": ["message.read", "message.send"],
+  "triggers": {
+    "commands": ["/weather", "/w"],
+    "category": "tool"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "default_city": {
+        "type": "string",
+        "title": "默认城市",
+        "description": "用户只发「天气」时用这个城市",
+        "default": "北京"
+      },
+      "unit": {
+        "type": "string",
+        "title": "温度单位",
+        "description": "c 或 f",
+        "default": "c"
+      }
+    }
+  }
+}

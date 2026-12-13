@@ -1,0 +1,1 @@
+{"id": "console-d11da7", "name": "控制台测试插件", "version": "1.0.0", "runtime": "process", "entry": "main.py", "description": "带 stderr 输出，用来验证控制台", "triggers": {"commands": ["/test"], "category": "tool"}}

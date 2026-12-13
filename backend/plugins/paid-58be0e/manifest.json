@@ -1,0 +1,1 @@
+{"id": "paid-58be0e", "name": "付费测试插件", "version": "1.0.0", "runtime": "process", "entry": "main.py", "triggers": {"commands": ["/p"]}}

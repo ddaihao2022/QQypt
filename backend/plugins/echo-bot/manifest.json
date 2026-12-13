@@ -1,0 +1,31 @@
+{
+  "id": "echo-bot",
+  "name": "回声助手",
+  "version": "1.0.0",
+  "runtime": "process",
+  "entry": "main.py",
+  "description": "把用户说的话按配置的格式复述回去，用来验证插件协议是否打通。内置命令与其他示例。",
+  "permissions": ["message.read", "message.send"],
+  "triggers": {
+    "commands": ["/echo", "/复述", "/ping"],
+    "keywords": ["复读"],
+    "category": "tool"
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "prefix": {
+        "type": "string",
+        "title": "回复前缀",
+        "description": "回复内容前面加的一段文字",
+        "default": "你说："
+      },
+      "uppercase": {
+        "type": "boolean",
+        "title": "转成大写",
+        "description": "把回复内容转成大写（中文无影响）",
+        "default": false
+      }
+    }
+  }
+}
