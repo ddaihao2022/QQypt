@@ -32,18 +32,23 @@
         </div>
         <div class="current-usage">
           <div class="usage-head">
-            <span>本月发送</span>
+            <span>本周期发送</span>
             <span class="usage-num">
               {{ num(data.sent) }}
               <i>/ {{ data.allowance > 0 ? num(data.allowance) : '不限' }}</i>
             </span>
           </div>
+          <div v-if="periodRange" class="usage-period">周期区间 {{ periodRange }}</div>
           <div class="usage-bar">
             <span :style="{ width: percent + '%' }" :class="{ hot: percent >= 80 }" />
           </div>
           <div class="usage-foot">
             <span>收到 {{ num(data.received) }} 条（不计费）</span>
             <span v-if="data.remaining !== null">剩余 {{ num(data.remaining) }} 条</span>
+          </div>
+          <!-- 套餐额度用尽后由已购买的额度顶上：只计量不拦，所以 sent 可能大于 allowance -->
+          <div v-if="overCount > 0" class="usage-over">
+            已用额度包 {{ num(overCount) }} 条（套餐额度用尽后自动使用已购买的额度继续发送）
           </div>
         </div>
       </section>
@@ -76,7 +81,7 @@
             <span class="unit">/ {{ period === 'year' ? '年' : '月' }}</span>
           </div>
           <div class="plan-quota">
-            每月发送 <strong>{{ plan.monthly_sent_quota ? num(plan.monthly_sent_quota) : '不限' }}</strong> 条
+            每周期发送 <strong>{{ plan.monthly_sent_quota ? num(plan.monthly_sent_quota) : '不限' }}</strong> 条
           </div>
           <ul class="plan-features">
             <li v-for="(item, idx) in plan.features" :key="idx">
@@ -121,7 +126,7 @@
         show-icon
         class="note"
         message="计费口径"
-        description="只统计「机器人发出的消息」，收到的消息、被拦截的消息都不扣额度；额度每月 1 日（UTC）重置。套餐可提前续费，剩余天数会累加。"
+        :description="billingNote"
       />
     </a-spin>
 
@@ -184,7 +189,14 @@ const data = ref({
   current_plan_code: 'free',
   plan_name: '免费版',
   expires_at: null,
-  month: '',
+  // 计费周期口径：订阅用户按订阅日滚动，免费版按自然月。
+  // 老接口没有 period_* 时按自然月降级；month 现在是「周期键」（S261213 / 2026-12），不是日期。
+  period_kind: 'calendar',
+  period_start: null,
+  period_end: null,
+  period_label: '',
+  // 套餐额度用尽、由已购买额度顶上的条数（老接口没有就按 0）
+  over: 0,
   sent: 0,
   received: 0,
   allowance: 0,
@@ -207,6 +219,43 @@ const num = (v) => Number(v || 0).toLocaleString('zh-CN')
 const percent = computed(() => {
   if (!data.value.allowance) return 0
   return Math.min(100, Math.round((data.value.sent / data.value.allowance) * 100))
+})
+
+// 超出套餐额度、由已购买额度继续发送的条数；缺字段/负数一律当 0
+const overCount = computed(() => {
+  const n = Number(data.value.over)
+  return Number.isFinite(n) && n > 0 ? n : 0
+})
+
+// 周期口径：后端给了 subscription 才算订阅周期，其余（含老接口无字段）按自然月
+const periodKind = computed(() =>
+  data.value.period_kind === 'subscription' ? 'subscription' : 'calendar'
+)
+
+// 周期区间由后端直接给（"2026-12-13 ~ 2027-01-11"），空就不显示
+const periodRange = computed(() => String(data.value.period_label || '').trim())
+
+// 「12月13日」从 period_label 的起点取，和上面显示的区间同源，不会出现差一天
+const periodStartLabel = computed(() => {
+  const first = periodRange.value.split('~')[0].trim()
+  const m = first.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (!m) return ''
+  return `${Number(m[2])}月${Number(m[3])}日`
+})
+
+const billingNote = computed(() => {
+  const head = '只统计「机器人发出的消息」，收到的消息、被拦截的消息都不扣额度。'
+  // 这句是本轮的核心承诺：月额度用尽 ≠ 停发，买过的额度包还能顶
+  const pkg = '套餐额度用尽后，购买的额度包仍可继续发送。'
+  const tail = '套餐可提前续费，剩余天数累加。'
+  if (periodKind.value === 'subscription') {
+    const start = periodStartLabel.value
+    const cycle = start
+      ? `额度按订阅周期重置（订阅日 ${start} 起每 30 天一个周期）；没订阅时按自然月。`
+      : '额度按订阅周期重置；没订阅时按自然月。'
+    return head + cycle + pkg + tail
+  }
+  return `${head}额度按自然月 1 日重置。${pkg}${tail}`
 })
 
 const daysLeft = computed(() => {
@@ -406,6 +455,25 @@ onBeforeUnmount(stopPolling)
   font-style: normal;
   font-weight: 500;
   opacity: 0.75;
+}
+.usage-period {
+  margin-top: 5px;
+  font-size: 11.5px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+/* 额度包顶上的条数：正面信息，不用告警色（蓝底卡片上用浅绿） */
+.usage-over {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 8px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(201, 255, 61, 0.16);
+  border: 1px solid rgba(201, 255, 61, 0.34);
+  color: #eaffb0;
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 .usage-bar {
   margin: 8px 0 6px;

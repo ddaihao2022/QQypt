@@ -14,6 +14,7 @@ import secrets
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -23,6 +24,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 
 from app.db.base import Base
@@ -122,13 +124,29 @@ class Ledger(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
 
 
+class QuotaPackageScope(str, enum.Enum):
+    BOT = "bot"          # 机器人专属：只给指定的那台机器人加额度
+    ACCOUNT = "account"  # 账户共享：该账户下所有机器人共用（不与专属包重复扣费）
+
+
 class QuotaPackage(Base):
-    """可售卖的配额包：加给机器人多少条消息额度、多少天。"""
+    """可售卖的配额包：加多少条消息额度、多少天。
+
+    ``scope`` 决定额度加到哪：
+
+    - ``bot``：加给下单时指定的机器人（``bots.quota``），老口径，默认值；
+    - ``account``：加到账户共享池（``account_quotas``），该账户下所有机器人通用。
+
+    两种包不叠加计费：发送时先扣机器人专属池，不够才落账户池，一笔只扣一个池
+    （见 ``services/message_quota.py``）。账户包因为更灵活，同一额度下定价略高于专属包。
+    """
 
     __tablename__ = "quota_packages"
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(80), nullable=False)
+    #: bot / account
+    scope = Column(String(16), default=QuotaPackageScope.BOT.value, nullable=False)
     messages = Column(Integer, nullable=False, default=10000)
     price = Column(Float, nullable=False, default=0.0)
     days = Column(Integer, nullable=False, default=30)
@@ -137,3 +155,35 @@ class QuotaPackage(Base):
     sort_order = Column(Integer, default=0)
 
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AccountQuota(Base):
+    """账户共享消息额度（只由配额包 / 管理员调账增减）。
+
+    为什么单独一张表而不是往 ``users`` 上加列：
+
+    - ``users`` 是热表，登录/鉴权每次都要读，不该为了额度把行变宽；
+    - 一条 ``UPDATE ... WHERE balance >= n RETURNING`` 就能原子扣减，和
+      ``ai_credit_accounts`` 是同一套做法，并发事件下不会扣成负数。
+
+    ``balance`` 是唯一真相，``total_granted / total_used`` 只用于对账展示
+    （中间可能有管理员调账，别拿它们相减反推余额）。
+    """
+
+    __tablename__ = "account_quotas"
+    __table_args__ = (UniqueConstraint("user_id", name="uq_account_quota_user"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    #: 剩余条数
+    balance = Column(BigInteger, default=0, nullable=False)
+    total_granted = Column(BigInteger, default=0, nullable=False)
+    total_used = Column(BigInteger, default=0, nullable=False)
+    #: 到期时间：买额度包时按「订阅到期日」写，续费会顺延。
+    #: 为空表示不过期（老数据 / 手工调整）。过期后额度保留但不再参与扣费。
+    expires_at = Column(DateTime, nullable=True)
+
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

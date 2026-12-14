@@ -37,6 +37,7 @@ from app.models.ops import GlobalFilter, MessageTail, SendLog, WelcomeMessage
 from app.models.user import User
 from app.models.webhook import WebhookForward
 from app.services import plans as plan_service
+from app.services import message_quota
 from app.services.chat_bus import publish_outbound
 from app.services.qq_api import QQApiError, QQBotApi
 
@@ -1002,18 +1003,42 @@ async def _dispatch_event(event_pk: int) -> None:
                     # 群聊自然落到下面的「一次性发送」。
                     and (ai_cfg.stream_mode or "auto") in ("auto", "c2c")
                 ):
+                    # 流式一旦开始往回吐字就退不回来了，所以额度在**开流之前**扣。
+                    # 两池一次只扣一个（专属 → 账户），见 services/message_quota.py
+                    ok_stream, stream_pool, stream_reason = await message_quota.charge_send(
+                        session, bot, 1
+                    )
+                    if not ok_stream:
+                        event.status = EventStatus.SKIPPED.value
+                        event.error = stream_reason
+                        event.processed_at = datetime.utcnow()
+                        event.latency_ms = int(
+                            (time.perf_counter() - started) * 1000
+                        )
+                        await session.commit()
+                        return
+
                     streamed_text = await _stream_to_c2c(session, bot, msg, ai_cfg)
                     if streamed_text:
                         # 流式是「一条消息 + 多个分片」，消息额度只算 1 条
                         allowance, _plan_name = await plan_service.allowance_of(
                             session, bot.user_id
                         )
+                        # 流式是「一条消息 + 多个分片」，消息额度只算 1 条。
+                        # 由付费额度付的那单只计量不拦（与一次性发送保持同一口径）
                         await plan_service.consume_send(
-                            session, bot.user_id, allowance, 1
+                            session,
+                            bot.user_id,
+                            allowance,
+                            1,
+                            enforce=stream_pool == message_quota.POOL_UNLIMITED,
                         )
                         await _bump_usage(session, bot.id, sent=True)
                         bot.message_sent = (bot.message_sent or 0) + 1
-                        bot.quota_used = (bot.quota_used or 0) + 1
+                        if stream_pool == message_quota.POOL_BOT:
+                            await _maybe_warn_quota(
+                                session, bot, int(bot.quota_used or 0), int(bot.quota or 0)
+                            )
 
                         event.status = EventStatus.PROCESSED.value
                         event.source = EventSource.AI_CHAT.value
@@ -1026,6 +1051,9 @@ async def _dispatch_event(event_pk: int) -> None:
                         )
                         await session.commit()
                         return
+
+                    # 一个字都没吐出来：把刚扣的额度还回原池，别让用户白掉
+                    await message_quota.refund_send(session, bot, stream_pool, 1)
 
                 reply = await _builtin_ai(session, bot, msg)
                 if reply:
@@ -1075,28 +1103,43 @@ async def _dispatch_event(event_pk: int) -> None:
         except Exception as exc:  # noqa: BLE001
             logger.warning("拼接消息尾巴失败：%s", exc)
 
-        # 计费：只算发送。先看每机器人额度（老口径，0 不限），再看账号套餐额度
+        # 计费：只算发送。两个额度池一次只扣一个（机器人专属 → 账户共享），
+        # 见 services/message_quota.py；套餐月额度在这之后单独计量。
         send_n = len(replies)
-        bot_quota = int(bot.quota or 0)
-        if bot_quota > 0 and int(bot.quota_used or 0) + send_n > bot_quota:
+        # 「这单是不是买的额度在付」：买的额度（专属池里花钱的那部分 / 账户共享池）
+        # 用尽前先看清楚，决定套餐闸是拦还是只计量。
+        paid_before = (
+            message_quota.purchased_remaining(bot) > 0
+            or await message_quota.balance_of(session, bot.user_id) > 0
+        )
+        allowed, quota_pool, quota_reason = await message_quota.charge_send(
+            session, bot, send_n
+        )
+        if not allowed:
             event.status = EventStatus.SKIPPED.value
-            event.error = (
-                f"机器人额度不足（已用 {int(bot.quota_used or 0)}/{bot_quota}）："
-                "充值或购买配额包后自动恢复"
-            )
+            event.error = quota_reason
             event.processed_at = datetime.utcnow()
             await session.commit()
             return
 
+        # 用户口径「买了额度包就能继续发」：这单由付费额度付 → 套餐额度只计量不拦
+        paid_by_pack = paid_before and quota_pool in (
+            message_quota.POOL_BOT,
+            message_quota.POOL_ACCOUNT,
+        )
+
         allowance, plan_name = await plan_service.allowance_of(session, bot.user_id)
         plan_ok, month_sent = await plan_service.consume_send(
-            session, bot.user_id, allowance, send_n
+            session, bot.user_id, allowance, send_n, enforce=not paid_by_pack
         )
         if not plan_ok and settings.QUOTA_ENFORCE:
+            # 套餐额度拦下来时，把刚才扣的消息额度还回原池：
+            # 这条消息最终没发出去，额度不该算用户的
+            await message_quota.refund_send(session, bot, quota_pool, send_n)
             event.status = EventStatus.SKIPPED.value
             event.error = (
-                f"{plan_name}本月发送额度已用完（{month_sent}/{allowance}）："
-                "在「账户 → 套餐」里升级或续费后自动恢复"
+                f"{plan_name}本周期发送额度已用完（{month_sent}/{allowance}）："
+                "购买额度包（商城）或升级套餐后自动恢复"
             )
             event.processed_at = datetime.utcnow()
             await session.commit()
@@ -1121,6 +1164,8 @@ async def _dispatch_event(event_pk: int) -> None:
                     latency_ms=int((time.perf_counter() - send_started) * 1000),
                 )
                 if idx == 0:
+                    # 主回复都没发出去 = 这条消息对用户毫无价值，把刚扣的额度还回去
+                    await message_quota.refund_send(session, bot, quota_pool, send_n)
                     event.status = EventStatus.FAILED.value
                     event.source = source.value
                     event.reply_summary = item.summary()
@@ -1155,9 +1200,16 @@ async def _dispatch_event(event_pk: int) -> None:
             hit_row.trigger_count = (hit_row.trigger_count or 0) + 1
 
         bot.message_sent = (bot.message_sent or 0) + sent_count
-        bot.quota_used = (bot.quota_used or 0) + sent_count
-        if bot_quota > 0:
-            await _maybe_warn_quota(session, bot, int(bot.quota_used), bot_quota)
+        # 额度在 charge_send 里已经整笔扣过（专属池自增 / 账户池自减），这里不再累加。
+        # 但「只算真正发出去的」这条老口径要保住：发失败的条数按原池退回。
+        if sent_count < send_n:
+            await message_quota.refund_send(
+                session, bot, quota_pool, send_n - sent_count
+            )
+        if quota_pool == message_quota.POOL_BOT:
+            await _maybe_warn_quota(
+                session, bot, int(bot.quota_used or 0), int(bot.quota or 0)
+            )
         for _ in range(sent_count):
             await _bump_usage(session, bot.id, sent=True)
 

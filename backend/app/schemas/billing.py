@@ -99,11 +99,15 @@ class WalletOut(BaseModel):
     agent_level_id: Optional[int] = None
     providers: list[dict] = Field(default_factory=list)
     recent: list[LedgerOut] = Field(default_factory=list)
+    #: 账户共享消息额度剩余（该账户下所有机器人通用）
+    account_quota: int = 0
 
 
 class PackageOut(BaseModel):
     id: int
     name: str
+    #: bot=机器人专属（默认，老数据都是它）；account=账户共享，所有机器人通用
+    scope: str = "bot"
     messages: int = 0
     price: float = 0.0
     days: int = 30
@@ -113,11 +117,27 @@ class PackageOut(BaseModel):
 
 class PackageIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
+    #: bot=机器人专属；account=账户共享（同一额度下建议比专属包贵 15%–20%）
+    scope: str = Field("bot", pattern="^(bot|account)$")
     messages: int = Field(..., gt=0)
     price: float = Field(..., ge=0)
     days: int = Field(30, ge=1, le=3650)
     description: Optional[str] = None
     enabled: bool = True
+
+
+class AccountQuotaOut(BaseModel):
+    """账户共享额度池的口径（商城 / 账户页用）。"""
+
+    scope: str = "account"
+    #: 剩余可用条数
+    balance: int = 0
+    total_granted: int = 0
+    total_used: int = 0
+    #: 额度有效期：跟着订阅到期日走；None = 不过期
+    expires_at: Optional[datetime] = None
+    #: 已过有效期（额度保留但不参与扣费，续费后自动顺延）
+    expired: bool = False
 
 
 class LevelOut(BaseModel):
@@ -190,8 +210,8 @@ class AdjustIn(BaseModel):
     user_id: int
     #: 正数加、负数扣。**单位随 scope 变**：balance=元、ai=token、quota=条
     amount: float = Field(0.0, description="正数加、负数扣；单位随 scope")
-    #: balance=钱包余额；ai=AI 额度（折合 token）；quota=机器人消息额度
-    scope: str = Field("balance", pattern="^(balance|ai|quota)$")
+    #: balance=钱包余额；ai=AI 额度（折合 token）；quota=机器人消息额度；account_quota=账户共享消息额度
+    scope: str = Field("balance", pattern="^(balance|ai|quota|account_quota)$")
     #: scope=quota 时必填：调哪台机器人的配额
     bot_id: Optional[int] = None
     description: str = Field("管理员调账", max_length=200)
@@ -217,16 +237,25 @@ class PlanOut(BaseModel):
 
 class PlanListOut(BaseModel):
     plans: list[PlanOut] = Field(default_factory=list)
-    #: 当前套餐（没订阅就是免费版）与本月的发送量
+    #: 当前套餐（没订阅就是免费版）与本周期的发送量
     current_plan_code: str = "free"
     plan_name: str = "免费版"
     expires_at: Optional[datetime] = None
     period: Optional[str] = None
+    #: 当前额度周期键：订阅周期是 S%y%m%d，自然月是 YYYY-MM
     month: str = ""
+    #: subscription=跟着订阅日切；calendar=自然月（没订阅）
+    period_kind: str = "calendar"
+    period_start: Optional[datetime] = None
+    period_end: Optional[datetime] = None
+    #: 给人看的周期区间，如 2026-12-12 ~ 2027-01-10
+    period_label: str = ""
     sent: int = 0
     received: int = 0
     allowance: int = 0
     remaining: Optional[int] = None
+    #: 超出套餐额度、由购买的额度包顶上的条数（页面可以提示「已用额度包 X 条」）
+    over: int = 0
 
 
 class SubscribeIn(BaseModel):

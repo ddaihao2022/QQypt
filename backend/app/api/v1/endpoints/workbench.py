@@ -27,6 +27,7 @@ from app.schemas.workbench import (
     WorkbenchDay,
     WorkbenchOut,
 )
+from app.services import message_quota
 from app.services.quota_mail import warn_line as quota_warn_line
 
 router = APIRouter()
@@ -107,6 +108,9 @@ async def workbench(
     week_messages = sum(item.received + item.sent for item in series)
     active = [b for b in bots if b.status == BotStatus.ACTIVE]
 
+    # 账户共享额度池：所有机器人通用，专属池不够时才落这里
+    account_pool = await message_quota.snapshot(db, current_user.id)
+
     # 今天处理失败的事件（响应异常 / 发送失败），只统计消息类
     failed_today = 0
     if bot_ids:
@@ -144,6 +148,8 @@ async def workbench(
         week_messages=week_messages,
         quota=sum(int(b.quota or 0) for b in bots),
         quota_used=sum(int(b.quota_used or 0) for b in bots),
+        account_quota=account_pool["balance"],
+        account_quota_used=account_pool["total_used"],
         failed_today=failed_today,
         quota_alerts=quota_alerts,
     )

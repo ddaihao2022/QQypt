@@ -30,7 +30,9 @@ from app.models.bot import Bot
 from app.models.plugin import Plugin, PluginInstall, PluginStatus
 from app.models.user import User, UserRole
 from app.services import plans as plan_service
+from app.services import message_quota
 from app.schemas.billing import (
+    AccountQuotaOut,
     AdjustIn,
     CardGenerateIn,
     CardOut,
@@ -161,8 +163,21 @@ async def _resolve_product(
         package = await session.get(QuotaPackage, payload.target_id or 0)
         if package is None or not package.enabled:
             raise HTTPException(status_code=404, detail="配额包不存在或已下架")
+        scope = (package.scope or "bot").lower()
+        if scope == "account":
+            # 账户共享包：额度进账户池，所有机器人通用，所以不需要指定机器人
+            return (
+                f"账户共享额度包：{package.name}",
+                float(package.price) * discount,
+                {
+                    "package_id": package.id,
+                    "scope": "account",
+                    "messages": package.messages,
+                    "days": package.days,
+                },
+            )
         if not payload.bot_id:
-            raise HTTPException(status_code=400, detail="购买配额包需要指定机器人")
+            raise HTTPException(status_code=400, detail="购买机器人专属配额包需要指定机器人")
         bot = await session.get(Bot, payload.bot_id)
         if bot is None or bot.user_id != user.id:
             raise HTTPException(status_code=404, detail="机器人不存在")
@@ -171,6 +186,7 @@ async def _resolve_product(
             float(package.price) * discount,
             {
                 "package_id": package.id,
+                "scope": "bot",
                 "messages": package.messages,
                 "days": package.days,
                 "bot_id": bot.id,
@@ -235,6 +251,15 @@ async def _fulfill(session: AsyncSession, order: Order) -> str:
             )
         )
         label = "年付" if period == "year" else "月付"
+        # 额度有效期跟着订阅走：续费/开通用同一个到期日顺延已买的额度包，
+        # 否则用户会看到「订阅到 1 月、额度 12 月就冻结」这种自相矛盾的状态。
+        try:
+            await message_quota.extend_account_expiry(session, user.id, end)
+            moved = await message_quota.extend_bot_expiry(session, user.id, end)
+            if moved:
+                logger.info("套餐续费顺延 %s 台机器人的专属额度到期日到 %s", moved, end)
+        except Exception as exc:  # noqa: BLE001 - 顺延失败不该拦开通
+            logger.warning("顺延额度有效期失败（user=%s）：%s", user.id, exc)
         return f"已开通 {plan.name}（{label}），有效期至 {end:%Y-%m-%d %H:%M}"
 
     if order.kind == OrderKind.RECHARGE.value:
@@ -303,14 +328,38 @@ async def _fulfill(session: AsyncSession, order: Order) -> str:
         )
 
     if order.kind == OrderKind.QUOTA_PACKAGE.value:
+        added = int(meta.get("messages") or 0)
+        if added <= 0:
+            # 快照被改坏 / 老数据缺字段时别让它变成 500，给一句能查的话
+            raise HTTPException(status_code=400, detail="订单里没有额度面额，无法交付")
+        # 额度有效期以「订阅到期日」为基准：有订阅就跟着订阅走，
+        # 没订阅才退回「购买日 + 包上的天数」。过期不动额度，只冻结使用；续费会自动顺延。
+        days = int(meta.get("days") or 30)
+        sub = await plan_service.active_subscription(session, user.id)
+        expires_at = sub.end_at if sub is not None else datetime.utcnow() + timedelta(days=days)
+
+        if (meta.get("scope") or "bot").lower() == "account":
+            # 账户共享包：进账户池，所有机器人通用；不碰任何一台机器人的 quota
+            balance = await message_quota.grant(
+                session,
+                user.id,
+                added,
+                description=f"账户共享额度包（{order.order_no}）",
+                expires_at=expires_at,
+            )
+            return f"账户共享额度 +{added}（当前 {balance}，有效期至 {expires_at:%Y-%m-%d}）"
+
         bot = await session.get(Bot, meta.get("bot_id") or 0)
         if bot is None:
             raise HTTPException(status_code=400, detail="机器人已不存在，无法加配额")
-        added = int(meta.get("messages") or 0)
         bot.quota = (bot.quota or 0) + added
-        note = f"配额包 +{added}"
+        # 记进「花钱的额度」：套餐月额度用尽后靠这部分继续发（用户口径「买了就能继续发」）
+        bot.quota_purchased = (bot.quota_purchased or 0) + added
+        # 已有更晚的有效期就保留更晚的，别因为再买一次把日期提前
+        if bot.quota_expires_at is None or bot.quota_expires_at < expires_at:
+            bot.quota_expires_at = expires_at
         bot.last_error = None
-        return f"机器人额度 +{added}（当前 {bot.quota}）"
+        return f"机器人额度 +{added}（当前 {bot.quota}，有效期至 {bot.quota_expires_at:%Y-%m-%d}）"
 
     if order.kind == OrderKind.AI_PACK.value:
         from app.models.ai_chat import AICreditPack
@@ -483,6 +532,7 @@ async def wallet(
         agent_level_id=current_user.agent_level_id,
         providers=list_providers(await payment_config(db)),
         recent=await ledger_of(db, current_user.id, limit=10),
+        account_quota=await message_quota.balance_of(db, current_user.id),
     )
 
 
@@ -516,6 +566,7 @@ async def list_packages(
         PackageOut(
             id=r.id,
             name=r.name,
+            scope=(r.scope or "bot"),
             messages=r.messages,
             price=r.price,
             days=r.days,
@@ -524,6 +575,19 @@ async def list_packages(
         )
         for r in rows
     ]
+
+
+@router.get("/quota", response_model=AccountQuotaOut, summary="账户共享消息额度")
+async def account_quota(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """账户共享额度池：买账户级配额包加到这里，该账户下所有机器人通用。
+
+    与机器人专属额度（``bots.quota``）是两个池，发送时先扣专属池、不够才落这里，
+    一笔只扣一个池（见 ``services/message_quota.py``）。
+    """
+    return AccountQuotaOut(**await message_quota.snapshot(db, current_user.id))
 
 
 @router.get("/agent/levels", response_model=list[LevelOut])
@@ -564,7 +628,8 @@ async def create_order(
     title, amount, snapshot = await _resolve_product(db, current_user, payload)
     discount = await _discount_of(db, current_user)
 
-    if payload.bot_id:
+    # 账户共享包不吃 bot_id（额度进账户池），别把无关字段写进快照
+    if payload.bot_id and snapshot.get("scope", "bot") != "account":
         snapshot = {**snapshot, "bot_id": payload.bot_id}
 
     final_amount = round(amount, 2)
@@ -849,10 +914,15 @@ async def _plan_list(db: AsyncSession, user: User) -> PlanListOut:
         expires_at=snap["expires_at"],
         period=snap["period"],
         month=snap["month"],
+        period_kind=snap["period_kind"],
+        period_start=snap["period_start"],
+        period_end=snap["period_end"],
+        period_label=snap["period_label"],
         sent=snap["sent"],
         received=snap["received"],
         allowance=snap["allowance"],
         remaining=snap["remaining"],
+        over=snap["over"],
     )
 
 
@@ -1179,7 +1249,8 @@ async def admin_list_packages(
     ).scalars().all()
     return [
         PackageOut(
-            id=r.id, name=r.name, messages=r.messages, price=r.price, days=r.days,
+            id=r.id, name=r.name, scope=(r.scope or "bot"), messages=r.messages,
+            price=r.price, days=r.days,
             description=r.description, enabled=bool(r.enabled),
         )
         for r in rows
@@ -1196,6 +1267,7 @@ async def create_package(
         raise HTTPException(status_code=403, detail="缺少 config.write 权限")
     row = QuotaPackage(
         name=payload.name,
+        scope=payload.scope,
         messages=payload.messages,
         price=payload.price,
         days=payload.days,
@@ -1206,7 +1278,8 @@ async def create_package(
     await db.commit()
     await db.refresh(row)
     return PackageOut(
-        id=row.id, name=row.name, messages=row.messages, price=row.price, days=row.days,
+        id=row.id, name=row.name, scope=(row.scope or "bot"), messages=row.messages,
+        price=row.price, days=row.days,
         description=row.description, enabled=bool(row.enabled),
     )
 
@@ -1228,7 +1301,8 @@ async def update_package(
     await db.commit()
     await db.refresh(row)
     return PackageOut(
-        id=row.id, name=row.name, messages=row.messages, price=row.price, days=row.days,
+        id=row.id, name=row.name, scope=(row.scope or "bot"), messages=row.messages,
+        price=row.price, days=row.days,
         description=row.description, enabled=bool(row.enabled),
     )
 
@@ -1437,6 +1511,7 @@ async def adjust_target(
             "role": getattr(user.role, "value", str(user.role)),
         },
         "ai_balance": await ai_credits.balance_of(db, user.id),
+        "account_quota": await message_quota.balance_of(db, user.id),
         "bots": [
             {
                 "id": b.id,
@@ -1456,13 +1531,14 @@ async def adjust_balance(
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """管理员调整额度：钱包余额 / AI 额度 / 机器人消息额度。
+    """管理员调整额度：钱包余额 / AI 额度 / 机器人消息额度 / 账户共享消息额度。
 
-    正数加、负数扣，三种额度各自留痕：
+    正数加、负数扣，四种额度各自留痕：
 
     - ``balance``：写 ``ledger``（资金流水）；
     - ``ai``：写 ``ai_credit_logs``（额度流水）；
-    - ``quota``：直接改 ``bots.quota``，不改已用量。
+    - ``quota``：直接改 ``bots.quota``，不改已用量；
+    - ``account_quota``：改账户共享池 ``account_quotas.balance``（所有机器人通用）。
     """
     if not await has_scope(db, current_user, "users.write"):
         raise HTTPException(status_code=403, detail="缺少 users.write 权限")
@@ -1546,6 +1622,10 @@ async def adjust_balance(
             note = ""
 
         bot.quota = max(0, after)
+        if delta > 0:
+            # 管理员加的量也当「花钱的额度」：套餐额度用尽时它能顶上，
+            # 否则客服补的额度会被套餐闸吃掉
+            bot.quota_purchased = (bot.quota_purchased or 0) + delta
         bot.last_error = None
 
         await record_audit(
@@ -1564,6 +1644,52 @@ async def adjust_balance(
             "quota": int(bot.quota or 0),
             "quota_used": used,
             "message": f"消息额度 {'+' if delta > 0 else ''}{delta:,}（{before:,} → {bot.quota:,}）{note}",
+        }
+
+    # ------------------------------------------------ 账户共享消息额度
+    if scope == "account_quota":
+        delta = int(amount)
+        if delta == 0:
+            raise HTTPException(status_code=400, detail="账户共享额度必须是整数（条）")
+
+        before = await message_quota.balance_of(db, user.id)
+        if delta > 0:
+            after = await message_quota.grant(
+                db,
+                user.id,
+                delta,
+                description=payload.description or f"管理员调整 +{delta:,} 条",
+            )
+        else:
+            ok, after = await message_quota.try_consume_account(db, user.id, abs(delta))
+            if not ok:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"扣减失败：账户共享额度只有 {after:,} 条，不够扣 {abs(delta):,}",
+                )
+
+        await record_audit(
+            db,
+            user=current_user,
+            action="account_quota.adjust",
+            target=f"user:{user.id}",
+            detail={
+                "delta": delta,
+                "before": before,
+                "after": after,
+                "description": payload.description,
+            },
+        )
+        await db.commit()
+        return {
+            "ok": True,
+            "scope": "account_quota",
+            "delta": delta,
+            "account_quota": after,
+            "message": (
+                f"账户共享额度 {'+' if delta > 0 else ''}{delta:,}"
+                f"（{before:,} → {after:,}）"
+            ),
         }
 
     # ------------------------------------------------ 钱包余额

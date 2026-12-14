@@ -51,6 +51,12 @@ api.interceptors.response.use(
     const url = error.config?.url || ''
     const fromAuthFlow = AUTH_FLOW.test(url)
 
+    // 页面声明了 silent 的可选请求（例如后端还没上线的端点）：不弹全局提示，
+    // 让页面自己降级（显示 0 / 不渲染），避免"页面明明能用却先弹一句请求失败"。
+    if (error.config?.silent) {
+      return Promise.reject(error)
+    }
+
     if (error.response) {
       const { status, data } = error.response
       const text = detailText(data?.detail)

@@ -9,6 +9,11 @@ export const billingApi = {
   ledger(params) {
     return api.get('/v1/billing/ledger', { params })
   },
+  // 账户共享额度（同一账户下所有机器人共用的消息额度池）
+  // silent：端点刚上线/尚未部署时不要拿红色 toast 打扰用户，由调用方降级显示 0
+  accountQuota() {
+    return api.get('/v1/billing/quota', { silent: true })
+  },
 
   // ===== 商品 =====
   packages() {

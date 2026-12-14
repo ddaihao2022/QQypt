@@ -21,6 +21,9 @@ class WorkbenchCounts(BaseModel):
 
     quota: int = 0
     quota_used: int = 0
+    #: 账户共享额度池（所有机器人通用，专属池不够时才落这里）
+    account_quota: int = 0
+    account_quota_used: int = 0
     #: 今天处理失败的事件数（响应异常、发送失败等）
     failed_today: int = 0
     #: 配额已过预警线 / 已用尽的机器人数

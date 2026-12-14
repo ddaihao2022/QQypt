@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import shutil
 import sys
 import uuid
 import zipfile
@@ -26,6 +27,10 @@ PASSWORD = "Passw0rd!2026"
 
 ok_count = 0
 fail_count = 0
+
+#: 本次跑出来的插件：收尾只清这一个（历史目录里混着市场在售的插件，绝不能扫目录删）
+created_plugin_id: int | None = None
+created_plugin_slug: str | None = None
 
 
 def check(name: str, cond: bool, extra: str = "") -> None:
@@ -105,7 +110,61 @@ def balance_of(client: httpx.Client, headers: dict) -> float:
     return float((r.json() or {}).get("balance") or 0)
 
 
+async def delete_plugin_rows(plugin_id: int) -> None:
+    """删掉本次造的插件与关联行。plugins 没有删除接口，只能在库里收尾。"""
+    from sqlalchemy import text
+
+    from app.db.base import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        for sql in (
+            "DELETE FROM plugin_installs WHERE plugin_id = :pid",
+            "DELETE FROM plugin_ratings WHERE plugin_id = :pid",
+            "DELETE FROM plugin_reviews WHERE plugin_id = :pid",
+            "DELETE FROM plugin_proxies WHERE plugin_id = :pid",
+            "DELETE FROM plugin_feedbacks WHERE plugin_id = :pid",
+            "DELETE FROM plugins WHERE id = :pid",
+        ):
+            try:
+                await session.execute(text(sql), {"pid": plugin_id})
+                await session.commit()
+            except Exception:  # noqa: BLE001 - 收尾失败不该盖住真正的断言结果
+                await session.rollback()
+
+
+def cleanup_created_plugin() -> str:
+    """只清「这次生成的 slug」目录 + plugins 行，历史残留一概不碰。"""
+    global created_plugin_id, created_plugin_slug
+    notes: list[str] = []
+    if created_plugin_id:
+        run_db(delete_plugin_rows(created_plugin_id))
+        notes.append(f"plugins#{created_plugin_id}")
+    if created_plugin_slug:
+        from app.core.config import settings
+
+        root = Path(settings.PLUGIN_DIR)
+        if not root.is_absolute():
+            root = Path(__file__).resolve().parents[1] / root
+        target = root / created_plugin_slug
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            notes.append(str(target))
+    return "、".join(notes)
+
+
 def main() -> int:
+    # 断言失败也要把这次造的插件收掉，否则每跑一次就多一个 paid-xxxx 目录
+    try:
+        return _run()
+    finally:
+        done = cleanup_created_plugin()
+        if done:
+            print(f"\n（已清理本次造的插件：{done}）")
+
+
+def _run() -> int:
+    global created_plugin_id, created_plugin_slug
+
     client = httpx.Client(base_url=BASE, timeout=30.0)
 
     print("0) 准备管理员与用户")
@@ -227,6 +286,10 @@ def main() -> int:
     )
     check("上传插件", r.status_code == 201, r.text)
     plugin_id = r.json().get("id") if r.status_code == 201 else None
+    if plugin_id:
+        # 记下来给收尾用（只删这一个 slug）
+        created_plugin_id = plugin_id
+        created_plugin_slug = slug
 
     if plugin_id:
         run_db(publish_plugin(plugin_id, 20.0))

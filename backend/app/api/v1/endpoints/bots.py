@@ -45,6 +45,7 @@ from app.schemas.bot import (
     SubscriptionUpdate,
     TransportUpdate,
 )
+from app.services import message_quota
 from app.services.qq_api import invalidate_token, verify_credentials
 
 logger = logging.getLogger(__name__)
@@ -424,6 +425,7 @@ async def bot_quota(
         )
     ).scalar_one_or_none()
 
+    account_left = await message_quota.balance_of(db, bot.user_id)
     return BotQuotaOut(
         bot_id=bot.id,
         quota=bot.quota or 0,
@@ -431,6 +433,11 @@ async def bot_quota(
         quota_remaining=max(0, (bot.quota or 0) - (bot.quota_used or 0)),
         today_received=usage.received if usage else 0,
         today_sent=usage.sent if usage else 0,
+        quota_expires_at=getattr(bot, "quota_expires_at", None),
+        # 账户共享池对这台机器人同样可用，单独给一份余量，前端才能解释「为什么还能发」
+        account_quota=account_left,
+        account_quota_remaining=account_left,
+        account_quota_expires_at=await message_quota.account_expiry(db, bot.user_id),
     )
 
 

@@ -120,6 +120,28 @@ def db_read_config(name: str) -> str | None:
     return run_db(_read())
 
 
+def db_period_key(user_name: str) -> str:
+    """当前额度周期键：订阅用户是 ``S%y%m%d``，没订阅才是自然月 ``YYYY-MM``。
+
+    额度周期跟着订阅日走（见 ``services/plans.current_period``），所以测试读写用量
+    也必须用这个键，否则会写到一张永远不计费的旧行上。
+    """
+    async def _read():
+        from sqlalchemy import select
+
+        from app.db.base import AsyncSessionLocal
+        from app.models.user import User
+        from app.services import plans as plan_service
+
+        async with AsyncSessionLocal() as session:
+            user = (
+                await session.execute(select(User).where(User.username == user_name))
+            ).scalar_one()
+            return (await plan_service.current_period(session, user.id))["key"]
+
+    return run_db(_read())
+
+
 def db_set_usage(user_name: str, sent: int) -> None:
     async def _write():
         from sqlalchemy import select
@@ -127,12 +149,14 @@ def db_set_usage(user_name: str, sent: int) -> None:
         from app.db.base import AsyncSessionLocal
         from app.models.plan import UsageMonth
         from app.models.user import User
+        from app.services import plans as plan_service
 
         async with AsyncSessionLocal() as session:
             user = (
                 await session.execute(select(User).where(User.username == user_name))
             ).scalar_one()
-            month = datetime.utcnow().strftime("%Y-%m")
+            # 周期跟着订阅走：订阅用户写 S%y%m%d 行，没订阅才写自然月行
+            month = (await plan_service.current_period(session, user.id))["key"]
             row = (
                 await session.execute(
                     select(UsageMonth).where(
@@ -156,12 +180,13 @@ def db_read_usage(user_name: str) -> tuple[int, int]:
         from app.db.base import AsyncSessionLocal
         from app.models.plan import UsageMonth
         from app.models.user import User
+        from app.services import plans as plan_service
 
         async with AsyncSessionLocal() as session:
             user = (
                 await session.execute(select(User).where(User.username == user_name))
             ).scalar_one()
-            month = datetime.utcnow().strftime("%Y-%m")
+            month = (await plan_service.current_period(session, user.id))["key"]
             row = (
                 await session.execute(
                     select(UsageMonth).where(

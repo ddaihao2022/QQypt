@@ -74,6 +74,10 @@
       <a-table :columns="pkgColumns" :data-source="packages" row-key="id" size="middle" :pagination="false">
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'price'">¥ {{ (record.price || 0).toFixed(2) }}</template>
+          <template v-else-if="column.key === 'scope'">
+            <a-tag v-if="record.scope === 'account'" color="blue">账户共享</a-tag>
+            <a-tag v-else>机器人专属</a-tag>
+          </template>
           <template v-else-if="column.key === 'enabled'">
             <a-badge :status="record.enabled ? 'success' : 'default'"
                      :text="record.enabled ? '上架' : '下架'" />
@@ -182,7 +186,7 @@
           style="width: 160px"
         />
         <a-button :loading="adjLoading" @click="loadAdjustTarget">查询用户</a-button>
-        <span class="muted">钱包余额 / AI 额度 / 机器人消息额度，都支持正数加、负数扣</span>
+        <span class="muted">钱包余额 / AI 额度 / 机器人消息额度 / 账户共享额度，都支持正数加、负数扣</span>
       </a-space>
 
       <template v-if="adjTarget">
@@ -196,6 +200,9 @@
           <a-descriptions-item label="AI 额度">
             {{ Number(adjTarget.ai_balance || 0).toLocaleString() }} token
           </a-descriptions-item>
+          <a-descriptions-item label="账户共享额度">
+            {{ Number(adjTarget.account_quota ?? 0).toLocaleString() }} 条
+          </a-descriptions-item>
         </a-descriptions>
 
         <a-space direction="vertical" size="middle" style="width: 100%">
@@ -203,6 +210,7 @@
             <a-radio-button value="balance">钱包余额</a-radio-button>
             <a-radio-button value="ai">AI 额度</a-radio-button>
             <a-radio-button value="quota">消息额度</a-radio-button>
+            <a-radio-button value="account_quota">账户共享额度</a-radio-button>
           </a-radio-group>
 
           <a-select
@@ -222,7 +230,7 @@
           <a-space wrap>
             <a-input-number
               v-model:value="adjForm.amount"
-              :step="adjForm.scope === 'ai' ? 100000 : adjForm.scope === 'quota' ? 1000 : 10"
+              :step="adjForm.scope === 'ai' ? 100000 : adjForm.scope === 'balance' ? 10 : 1000"
               style="width: 220px"
             />
             <span class="muted">
@@ -248,6 +256,21 @@
              @ok="savePackage" :confirm-loading="saving">
       <a-form layout="vertical">
         <a-form-item label="名称" required><a-input v-model:value="pkgForm.name" /></a-form-item>
+        <a-form-item label="适用范围">
+          <a-radio-group v-model:value="pkgForm.scope" button-style="solid">
+            <a-radio-button value="bot">机器人专属</a-radio-button>
+            <a-radio-button value="account">账户共享</a-radio-button>
+          </a-radio-group>
+          <div class="muted" style="margin-top: 6px">
+            <template v-if="pkgForm.scope === 'account'">
+              账户共享：额度进账户池，名下所有机器人通用、不重复扣费，下单不用选机器人。
+            </template>
+            <template v-else>
+              机器人专属：额度只加在买家选中的那一台机器人上。
+            </template>
+            同一额度下，账户共享包建议比专属包贵 15%–20%（灵活度溢价）。
+          </div>
+        </a-form-item>
         <a-row :gutter="12">
           <a-col :span="12">
             <a-form-item label="额度（条）" required>
@@ -262,6 +285,9 @@
         </a-row>
         <a-form-item label="有效天数">
           <a-input-number v-model:value="pkgForm.days" :min="1" style="width: 100%" />
+          <div v-if="pkgForm.scope === 'account'" class="muted" style="margin-top: 6px">
+            账户共享额度不按天回收，天数只作展示（建议填 3650，商城显示「长期有效（不按天回收）」）。
+          </div>
         </a-form-item>
         <a-form-item label="描述"><a-input v-model:value="pkgForm.description" /></a-form-item>
         <a-form-item><a-switch v-model:checked="pkgForm.enabled" /> 上架</a-form-item>
@@ -325,6 +351,7 @@ const adjTarget = ref(null)
 const adjForm = ref({
   user_id: null,
   // balance = 钱包余额；ai = AI 额度（token）；quota = 机器人消息额度（条）
+  // account_quota = 账户共享额度（条，账户下所有机器人通用）
   scope: 'balance',
   amount: 0,
   bot_id: null,
@@ -404,6 +431,7 @@ const orderColumns = [
 
 const pkgColumns = [
   { title: '名称', dataIndex: 'name', key: 'name' },
+  { title: '适用范围', key: 'scope', width: 130 },
   { title: '额度', dataIndex: 'messages', key: 'messages', width: 120 },
   { title: '价格', key: 'price', width: 110 },
   { title: '天数', dataIndex: 'days', key: 'days', width: 90 },
@@ -488,8 +516,17 @@ const cancel = async (record) => {
 
 const openPackage = (record) => {
   pkgForm.value = record
-    ? { ...record }
-    : { name: '', messages: 10000, price: 10, days: 30, description: '', enabled: true }
+    ? { ...record, scope: record.scope === 'account' ? 'account' : 'bot' }
+    : {
+        name: '',
+        // 老配额包都是机器人专属，新增默认也沿用 bot
+        scope: 'bot',
+        messages: 10000,
+        price: 10,
+        days: 30,
+        description: '',
+        enabled: true,
+      }
   pkgOpen.value = true
 }
 
@@ -502,6 +539,7 @@ const savePackage = async () => {
   try {
     const payload = {
       name: pkgForm.value.name,
+      scope: pkgForm.value.scope === 'account' ? 'account' : 'bot',
       messages: pkgForm.value.messages,
       price: pkgForm.value.price,
       days: pkgForm.value.days,

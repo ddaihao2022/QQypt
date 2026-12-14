@@ -115,7 +115,8 @@ async def main() -> None:
                 user_openid="user-openid-1",
             )
             ok = await dp._stream_to_c2c(db, bot, msg, cfg)
-            check("返回已发送", ok is True, str(ok))
+            # 返回类型是「发出的全文」（str），主流程要拿它写 event.reply_summary
+            check("返回已发送（返回发出的全文）", isinstance(ok, str) and bool(ok), repr(ok))
             check("至少发了 2 片", len(CALLS) >= 2, f"实际 {len(CALLS)} 片")
 
             if CALLS:
@@ -151,7 +152,7 @@ async def main() -> None:
                 user_openid="user-openid-1",
             )
             ok = await dp._stream_to_c2c(db, bot, gmsg, cfg)
-            check("群消息返回 False（交给一次性发送）", ok is False, str(ok))
+            check("群消息返回 None（交给一次性发送）", ok is None, str(ok))
             check("群消息一个分片都没发", len(CALLS) == 0, f"实际 {len(CALLS)}")
 
             print("\n[3] 没开流式时也不走")

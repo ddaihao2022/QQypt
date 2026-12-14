@@ -106,6 +106,11 @@
                   </div>
                 </a-col>
               </a-row>
+              <!-- 额度有效期以订阅到期日为基准（续费自动顺延）；后端没给就不占位 -->
+              <div v-if="quotaExpiresLine || quotaAccountLine" class="quota-note">
+                <span v-if="quotaExpiresLine">专属额度有效期至 {{ quotaExpiresLine }}</span>
+                <span v-if="quotaAccountLine">{{ quotaAccountLine }}</span>
+              </div>
               <!-- 待后端提供：配额历史趋势（按天）接口，例如 GET /v1/bots/{id}/quota/history，
                    当前只有实时总量与当日收发的口径 -->
             </a-spin>
@@ -765,6 +770,15 @@ const fmtTime = (value) => {
   return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm:ss') : raw
 }
 
+// 只到日期：额度有效期这类「到哪天」的展示不需要秒
+const fmtDate = (value) => {
+  if (!value) return ''
+  const raw = String(value)
+  const iso = /[zZ]|[+-]\d{2}:?\d{2}$/.test(raw) ? raw : `${raw.replace(' ', 'T')}Z`
+  const parsed = dayjs(iso)
+  return parsed.isValid() ? parsed.format('YYYY-MM-DD') : ''
+}
+
 const copyText = async (text) => {
   if (!text) {
     message.warning('没有可复制的内容')
@@ -862,6 +876,18 @@ const quotaPercent = computed(() => {
   const used = num(quota.value?.quota_used)
   if (total <= 0) return 0
   return Math.min(100, Math.round((used / total) * 100))
+})
+
+// 「专属额度有效期至 X」：后端给 quota_expires_at 才显示（续费自动顺延）
+const quotaExpiresLine = computed(() => fmtDate(quota.value?.quota_expires_at))
+
+// 「共享额度 剩余 N 条（有效期至 X）」：老接口没这两个字段时整行不渲染
+const quotaAccountLine = computed(() => {
+  const left = quota.value?.account_quota_remaining
+  if (left === undefined || left === null) return ''
+  const raw = quota.value?.account_quota_expires_at
+  const day = raw ? fmtDate(raw) : ''
+  return `共享额度 剩余 ${num(left).toLocaleString()} 条${day ? `（有效期至 ${day}）` : ''}`
 })
 
 const loadBot = async ({ silent = false } = {}) => {
@@ -1721,6 +1747,16 @@ const goList = () => router.push('/bots')
   font-size: 20px;
   font-weight: 600;
   margin-top: 4px;
+}
+
+/* 额度有效期：跟随订阅到期日，一小行说明，不动上面的统计块布局 */
+.quota-note {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--brand-text-tertiary);
 }
 
 /* 通道 */

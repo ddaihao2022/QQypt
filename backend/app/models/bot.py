@@ -52,6 +52,13 @@ class Bot(Base):
     status = Column(Enum(BotStatus), default=BotStatus.ACTIVE)
     quota = Column(Integer, default=10000)  # 消息配额
     quota_used = Column(Integer, default=0)
+    #: 上面 quota 里「花钱买的」那部分（额度包 / 管理员加额）。
+    #: 为什么要单独记：套餐月额度用尽时，只有买来的额度可以继续发（用户口径
+    #: 「买了额度包就能继续发」），随机器人附赠的默认额度不行。
+    quota_purchased = Column(BigInteger, default=0, nullable=False)
+    #: 专属额度的到期时间：买额度包时按「订阅到期日」写，续费会顺延；
+    #: 为空表示不过期（老数据 / 手工调整）。过期后额度保留但不再参与扣费。
+    quota_expires_at = Column(DateTime, nullable=True)
     
     # 试用机器人
     is_trial = Column(Boolean, default=False)

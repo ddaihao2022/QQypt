@@ -23,6 +23,7 @@
               机器人在线 {{ data.counts.online_bots }} / {{ data.counts.bots }}
             </span>
             <span class="chip">今日收发 {{ data.counts.today_messages }}</span>
+            <span class="chip">账户共享额度 {{ data.counts.account_quota || 0 }} 条</span>
             <span class="chip">
               账号邮箱{{ data.email_verified ? '已验证' : '未验证' }}
             </span>
@@ -173,6 +174,9 @@ const data = ref({
     week_messages: 0,
     quota: 0,
     quota_used: 0,
+    // 账户共享额度（账户下所有机器人共用）；后端未提供时按 0 显示
+    account_quota: 0,
+    account_quota_used: 0,
     failed_today: 0,
     quota_alerts: 0,
   },
@@ -249,6 +253,14 @@ const tiles = computed(() => {
       tone: c.online_bots ? 'ok' : 'warn',
     },
     { label: '配额使用', value: quotaText, extra: '累计收发', tone: '' },
+    {
+      label: '账户共享额度',
+      value: Number(c.account_quota) || 0,
+      extra: c.account_quota_used
+        ? `已用 ${c.account_quota_used} 条 · 机器人通用`
+        : '所有机器人通用',
+      tone: '',
+    },
     {
       label: '异常事件',
       value: c.failed_today,

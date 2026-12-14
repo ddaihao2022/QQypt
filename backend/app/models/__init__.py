@@ -32,7 +32,15 @@ from app.models.ai_chat import (
     BotAIConfig,
 )
 from app.models.audit import BotProfileHistory, LoginLog
-from app.models.billing import Ledger, Order, OrderKind, OrderStatus, QuotaPackage
+from app.models.billing import (
+    AccountQuota,
+    Ledger,
+    Order,
+    OrderKind,
+    OrderStatus,
+    QuotaPackage,
+    QuotaPackageScope,
+)
 from app.models.event import BotEvent, EventSource, EventStatus, MessageQuotaUsage
 from app.models.function import UserFunction
 from app.models.plan import Plan, Subscription, UsageMonth
@@ -89,6 +97,8 @@ __all__ = [
     "OrderKind",
     "Ledger",
     "QuotaPackage",
+    "QuotaPackageScope",
+    "AccountQuota",
     # AI 对话
     "AIModel",
     "AICreditPack",

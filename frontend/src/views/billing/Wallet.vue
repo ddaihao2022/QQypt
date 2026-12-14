@@ -28,6 +28,11 @@
             {{ wallet.role === 'agent' ? '代理账号' : '普通账号' }}
             <span v-if="wallet.agent_level_id"> · 等级 {{ wallet.agent_level_id }}</span>
           </div>
+          <div class="quota-line">
+            账户共享额度
+            <b>{{ accountQuotaBalance.toLocaleString() }}</b> 条
+            <span class="quota-hint">{{ accountQuotaHint }}</span>
+          </div>
         </a-card>
       </a-col>
 
@@ -209,8 +214,8 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { formatServerTime } from '@/utils/time'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { formatDate, formatServerTime } from '@/utils/time'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { AlipayCircleOutlined, WechatOutlined } from '@ant-design/icons-vue'
@@ -224,6 +229,29 @@ const redeeming = ref(false)
 const paying = ref(false)
 
 const wallet = ref({ balance: 0, role: 'user', agent_level_id: null })
+// 账户共享额度：优先用 /billing/wallet 里的 account_quota，缺失时退回 /billing/quota
+const accountQuota = ref({
+  balance: 0,
+  total_granted: 0,
+  total_used: 0,
+  expires_at: null,
+  expired: false,
+})
+// 余额来源：钱包接口优先（一次拿全），没这个字段时退回 /billing/quota 的结果
+const accountQuotaBalance = computed(() => {
+  const fromWallet = wallet.value?.account_quota
+  if (fromWallet !== undefined && fromWallet !== null) return Number(fromWallet) || 0
+  return Number(accountQuota.value?.balance) || 0
+})
+// 有效期来自同一次 /billing/quota 请求，拿不到就只说「通用」，不新增请求
+const accountQuotaHint = computed(() => {
+  const base = '名下所有机器人通用'
+  const raw = accountQuota.value?.expires_at
+  if (!raw) return base
+  const day = formatDate(raw)
+  if (!day) return base
+  return accountQuota.value?.expired ? `${base} · 额度已到期（${day}）` : `${base} · 有效期至 ${day}`
+})
 const router = useRouter()
 const goPlans = () => router.push('/billing/plans')
 
@@ -289,15 +317,26 @@ const formatTime = (v) => formatServerTime(v)
 const loadAll = async () => {
   loading.value = true
   try {
-    const [w, l, o, p] = await Promise.all([
+    const [w, l, o, p, q] = await Promise.all([
       billingApi.wallet(),
       billingApi.ledger({ limit: 50 }),
       billingApi.orders({ limit: 20 }),
       billingApi.plans().catch(() => null),
+      // 账户共享额度端点可能还没上线：失败就当 0，不影响钱包主体
+      billingApi.accountQuota().catch(() => null),
     ])
     if (p?.data) {
       planName.value = p.data.plan_name || '免费版'
       planSent.value = p.data.sent || 0
+    }
+    if (q?.data) {
+      accountQuota.value = {
+        balance: Number(q.data.balance) || 0,
+        total_granted: Number(q.data.total_granted) || 0,
+        total_used: Number(q.data.total_used) || 0,
+        expires_at: q.data.expires_at || null,
+        expired: q.data.expired === true,
+      }
     }
     wallet.value = w.data || wallet.value
     ledger.value = l.data || []
@@ -474,6 +513,25 @@ onBeforeUnmount(stopPolling)
 .meta {
   font-size: 12px;
   opacity: 0.78;
+}
+/* 账户共享额度：钱包卡里的一条补充信息，不抢余额的视觉重心 */
+.quota-line {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.22);
+  font-size: 12.5px;
+  opacity: 0.92;
+}
+.quota-line b {
+  margin: 0 2px;
+  font-size: 16px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+.quota-hint {
+  margin-left: 6px;
+  font-size: 11.5px;
+  opacity: 0.72;
 }
 
 .recharge .field-label {
