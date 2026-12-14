@@ -215,7 +215,7 @@ async function loadBots() {
   botsLoading.value = true
   try {
     const { data } = await botsApi.list()
-    bots.value = data?.items || data || []
+    bots.value = Array.isArray(data.bots) ? data.bots : []
     // 恢复上次选的机器人
     const saved = Number(localStorage.getItem('ai-kb-bot') || 0)
     const hit = bots.value.find((b) => b.id === saved)

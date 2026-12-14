@@ -291,7 +291,7 @@ async function loadAccount() {
   Object.assign(account, accResp.data)
   walletBalance.value = Number(walletResp.data?.balance ?? 0)
   packs.value = packResp.data || []
-  bots.value = botResp.data?.items || botResp.data || []
+  bots.value = Array.isArray(botResp.data?.bots) ? botResp.data.bots : []
 }
 
 async function loadLogs() {
