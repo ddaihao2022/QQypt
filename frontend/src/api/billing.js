@@ -31,6 +31,14 @@ export const billingApi = {
     return api.post(`/v1/billing/plans/${planId}/subscribe`, data)
   },
   // ===== 订单 =====
+  // 商城直付：一次下单，直接拿到「怎么付」（余额当场扣 / 扫码 / 跳转 / 人工）
+  //   body: { kind: 'quota_package'|'agent_upgrade', target_id, bot_id?, channel }
+  //   channel: 'alipay' | 'wxpay' | 'qqpay' | 'balance'
+  // silent：402 余额不足（detail 带差额）与端点未上线都由页面在弹窗里讲清楚，
+  //         不要额外弹一句盖住弹窗的红 toast。
+  checkout(data) {
+    return api.post('/v1/billing/checkout', data, { silent: true })
+  },
   // 站内支付：一步下单 + 拿二维码/跳转（不再「先建单再去账单支付」）
   recharge(data) {
     return api.post('/v1/billing/recharge', data)

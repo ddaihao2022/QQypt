@@ -36,6 +36,8 @@ class UserRegister(BaseModel):
     email: Optional[EmailStr] = Field(None, description="邮箱")
     email_code: Optional[str] = Field(None, max_length=12, description="邮箱验证码")
     captcha: Optional[CaptchaPayload] = Field(None, description="极验结果")
+    #: 代理邀请码（选填）：带上就把注册人挂到该代理名下
+    invite_code: Optional[str] = Field(None, max_length=16, description="邀请码（选填）")
 
 
 class UserLogin(BaseModel):
@@ -73,6 +75,11 @@ class UserInfo(BaseModel):
     role: UserRole
     balance: float
     created_at: datetime
+    #: 代理相关：自己是代理时才有 invite_code；agent_id 是「我的上级代理」
+    invite_code: Optional[str] = None
+    agent_id: Optional[int] = None
+    agent_level_id: Optional[int] = None
+    is_agent: bool = False
 
     class Config:
         from_attributes = True

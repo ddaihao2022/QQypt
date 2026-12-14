@@ -86,7 +86,7 @@ class BotQuotaOut(BaseModel):
     quota_remaining: int
     today_received: int = 0
     today_sent: int = 0
-    #: 专属额度到期时间（跟着订阅到期日走；None = 不过期）
+    #: 额度包不过期：这两个字段保留给前端兼容，恒为 None
     quota_expires_at: Optional[datetime] = None
     #: 账户共享额度：这台机器人自己的额度不够时会落这里（两池一次只扣一个）
     account_quota: int = 0

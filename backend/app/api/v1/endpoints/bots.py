@@ -433,11 +433,11 @@ async def bot_quota(
         quota_remaining=max(0, (bot.quota or 0) - (bot.quota_used or 0)),
         today_received=usage.received if usage else 0,
         today_sent=usage.sent if usage else 0,
-        quota_expires_at=getattr(bot, "quota_expires_at", None),
+        quota_expires_at=None,
         # 账户共享池对这台机器人同样可用，单独给一份余量，前端才能解释「为什么还能发」
         account_quota=account_left,
         account_quota_remaining=account_left,
-        account_quota_expires_at=await message_quota.account_expiry(db, bot.user_id),
+        account_quota_expires_at=None,
     )
 
 

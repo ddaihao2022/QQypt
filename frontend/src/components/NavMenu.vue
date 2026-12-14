@@ -39,6 +39,7 @@
       <a-menu-item key="/billing">钱包与充值</a-menu-item>
       <a-menu-item key="/billing/store">商城</a-menu-item>
       <a-menu-item key="/billing/ai">AI 额度</a-menu-item>
+      <a-menu-item key="/agent">代理中心</a-menu-item>
     </a-sub-menu>
 
     <a-sub-menu key="reply">

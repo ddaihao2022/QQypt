@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.v1.endpoints import (
     admin,
+    agent_center,
     ai_chat,
     api_rules,
     auth,
@@ -56,6 +57,8 @@ api_v1_router.include_router(functions.router, prefix="/functions", tags=["在�
 api_v1_router.include_router(api_rules.router, prefix="/api-rules", tags=["自定义 API 规则"])
 api_v1_router.include_router(openapi.router, prefix="/openapi", tags=["自定义 API"])
 api_v1_router.include_router(billing.router, prefix="/billing", tags=["资金"])
+# 代理中心（邀请码 / 分成 / 统计）：和早期草稿 endpoints/agent.py 不是一回事
+api_v1_router.include_router(agent_center.router, prefix="/agent", tags=["代理中心"])
 # AI 对话：配置挂在 /bots/{id}/ai，额度挂在 /ai/*，所以这里不加统一前缀
 api_v1_router.include_router(ai_chat.router, tags=["AI 对话"])
 
@@ -69,4 +72,5 @@ api_v1_router.include_router(ops.admin_router, prefix="/admin", tags=["平台敏
 api_v1_router.include_router(rbac.router, prefix="/admin/moderators", tags=["管理员权限"])
 api_v1_router.include_router(insights.admin_router, prefix="/admin", tags=["运营洞察"])
 api_v1_router.include_router(risk.router, prefix="/admin", tags=["风控与调试"])
+api_v1_router.include_router(agent_center.admin_router, prefix="/admin", tags=["代理管理"])
 api_v1_router.include_router(insights.public_router, prefix="/insights", tags=["公开洞察"])

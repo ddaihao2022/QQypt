@@ -122,19 +122,22 @@ class AccountQuota(Base):
 `PlanListOut` 新增 `period_kind`（`subscription` / `calendar`）、`period_start`、`period_end`、
 `period_label`（`2026-12-13 ~ 2027-01-11`），`month` 变成周期键（**前端别当日期渲染**）。
 
-### 2) 额度包有效期 = 订阅到期日
+### 2) 额度包**没有有效期**（2026-12-14 用户口径）
 
-| 列 | 含义 |
+「额度包都没有有效期」——所以买来的额度**永不过期**，也不跟订阅到期日挂钩：
+
+| 列 | 现状 |
 |---|---|
-| `bots.quota_expires_at` | 机器人专属额度的到期时间 |
-| `account_quotas.expires_at` | 账户共享额度的到期时间 |
+| `bots.quota_expires_at` | 保留但不再写入、不再判定（老数据里可能有值，读取时忽略） |
+| `account_quotas.expires_at` | 同上 |
 
-- 买包：`expires_at = 当前订阅 end_at`；没订阅才用 `now + 包天数`；已有更晚日期则保留更晚的；
-- 开通/续费套餐：把账户池与**所有机器人**的到期日顺延到新 `end_at`（只往后延，`NULL`=不过期不动）；
-- 扣费：过期池不参与扣费，**额度不删**；两池都不可用时 `error` 追加
-  「…已于 YYYY-MM-DD 到期（N 条被冻结）…额度有效期跟随订阅，续费后自动顺延」；
-- API：`GET /billing/quota` 增 `expires_at` / `expired`；`GET /bots/{id}/quota` 增
-  `quota_expires_at` / `account_quota_expires_at`。
+- 买包 / 管理员调账都不写有效期；
+- `charge_send` 不看有效期（上一版「过期冻结 + 续费顺延」已下线）；
+- `GET /billing/quota` 仍返回 `expires_at: null` / `expired: false`（前端兼容），
+  `GET /bots/{id}/quota` 的两个 `*_expires_at` 恒为 `null`；
+- 页面一律写「长期有效 / 不过期」。
+
+（历史：2026-12-14 下午曾按「有效期 = 订阅到期日 + 续费顺延」实现过一版，用户当天晚些时候否掉了。）
 
 ## 五之三、买了额度包就能继续发（越过套餐额度）
 

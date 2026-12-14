@@ -40,4 +40,32 @@ export const agentApi = {
   getSettings() {
     return api.get('/v1/agent/settings')
   },
+
+  // ===== 代理中心（本轮新增）=====
+  // 等级 / 折扣 / 分成比例 / 邀请码 / 邀请人数 / 成交额 / 累计佣金 / 最近分成
+  // silent：端点刚上线或尚未部署时不要弹红色 toast，由页面降级成空态 + 一句人话
+  me() {
+    return api.get('/v1/agent/me', { silent: true })
+  },
+
+  // 分成流水（分页）：?skip=&limit=
+  commissions(params) {
+    return api.get('/v1/agent/commissions', { params, silent: true })
+  },
+
+  // 懒生成 / 重置自己的邀请码（返回 invite_code）
+  createInviteCode() {
+    return api.post('/v1/agent/invite-code', {}, { silent: true })
+  },
+
+  // ===== 管理端 =====
+  // 代理列表：用户名 / 等级 / 邀请人数 / 成交额 / 累计佣金
+  adminList(params) {
+    return api.get('/v1/admin/agents', { params, silent: true })
+  },
+
+  // 管理端等级表（代理中心后台只读展示用，写入仍然走资金管理页）
+  adminLevels() {
+    return api.get('/v1/admin/billing/agent/levels', { silent: true })
+  },
 }

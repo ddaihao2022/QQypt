@@ -101,6 +101,12 @@ const routes = [
         meta: { menu: '/billing/ai' },
       },
       {
+        path: 'agent',
+        name: 'AgentCenter',
+        component: () => import('@/views/agent/Agent.vue'),
+        meta: { menu: '/agent' },
+      },
+      {
         path: 'keywords',
         name: 'Keywords',
         component: () => import('@/views/keywords/KeywordList.vue'),
@@ -262,7 +268,18 @@ const routes = [
         name: 'AdminAIAudit',
         component: () => import('@/views/admin/AIAudit.vue'),
       },
+      {
+        path: 'agents',
+        name: 'AdminAgents',
+        component: () => import('@/views/admin/Agents.vue'),
+      },
     ],
+  },
+  // 代理邀请链接是 /register?invite=CODE：登录页的注册表单就能承接。
+  // 这里必须保住 query，否则邀请码会被「未登录 → /login」的守卫吃掉。
+  {
+    path: '/register',
+    redirect: (to) => ({ path: '/login', query: to.query }),
   },
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]

@@ -36,6 +36,8 @@ from app.schemas.billing import (
     AdjustIn,
     CardGenerateIn,
     CardOut,
+    CheckoutIn,
+    CheckoutOut,
     LedgerOut,
     LevelIn,
     LevelOut,
@@ -251,15 +253,6 @@ async def _fulfill(session: AsyncSession, order: Order) -> str:
             )
         )
         label = "年付" if period == "year" else "月付"
-        # 额度有效期跟着订阅走：续费/开通用同一个到期日顺延已买的额度包，
-        # 否则用户会看到「订阅到 1 月、额度 12 月就冻结」这种自相矛盾的状态。
-        try:
-            await message_quota.extend_account_expiry(session, user.id, end)
-            moved = await message_quota.extend_bot_expiry(session, user.id, end)
-            if moved:
-                logger.info("套餐续费顺延 %s 台机器人的专属额度到期日到 %s", moved, end)
-        except Exception as exc:  # noqa: BLE001 - 顺延失败不该拦开通
-            logger.warning("顺延额度有效期失败（user=%s）：%s", user.id, exc)
         return f"已开通 {plan.name}（{label}），有效期至 {end:%Y-%m-%d %H:%M}"
 
     if order.kind == OrderKind.RECHARGE.value:
@@ -332,12 +325,7 @@ async def _fulfill(session: AsyncSession, order: Order) -> str:
         if added <= 0:
             # 快照被改坏 / 老数据缺字段时别让它变成 500，给一句能查的话
             raise HTTPException(status_code=400, detail="订单里没有额度面额，无法交付")
-        # 额度有效期以「订阅到期日」为基准：有订阅就跟着订阅走，
-        # 没订阅才退回「购买日 + 包上的天数」。过期不动额度，只冻结使用；续费会自动顺延。
-        days = int(meta.get("days") or 30)
-        sub = await plan_service.active_subscription(session, user.id)
-        expires_at = sub.end_at if sub is not None else datetime.utcnow() + timedelta(days=days)
-
+        # 额度包**不过期**（用户口径）：不再写有效期，也不按订阅到期日顺延
         if (meta.get("scope") or "bot").lower() == "account":
             # 账户共享包：进账户池，所有机器人通用；不碰任何一台机器人的 quota
             balance = await message_quota.grant(
@@ -345,9 +333,8 @@ async def _fulfill(session: AsyncSession, order: Order) -> str:
                 user.id,
                 added,
                 description=f"账户共享额度包（{order.order_no}）",
-                expires_at=expires_at,
             )
-            return f"账户共享额度 +{added}（当前 {balance}，有效期至 {expires_at:%Y-%m-%d}）"
+            return f"账户共享额度 +{added}（当前 {balance}，长期有效）"
 
         bot = await session.get(Bot, meta.get("bot_id") or 0)
         if bot is None:
@@ -355,11 +342,8 @@ async def _fulfill(session: AsyncSession, order: Order) -> str:
         bot.quota = (bot.quota or 0) + added
         # 记进「花钱的额度」：套餐月额度用尽后靠这部分继续发（用户口径「买了就能继续发」）
         bot.quota_purchased = (bot.quota_purchased or 0) + added
-        # 已有更晚的有效期就保留更晚的，别因为再买一次把日期提前
-        if bot.quota_expires_at is None or bot.quota_expires_at < expires_at:
-            bot.quota_expires_at = expires_at
         bot.last_error = None
-        return f"机器人额度 +{added}（当前 {bot.quota}，有效期至 {bot.quota_expires_at:%Y-%m-%d}）"
+        return f"机器人额度 +{added}（当前 {bot.quota}，长期有效）"
 
     if order.kind == OrderKind.AI_PACK.value:
         from app.models.ai_chat import AICreditPack
@@ -425,6 +409,13 @@ async def _fulfill_paid(session: AsyncSession, order: Order) -> str:
     order.status = OrderStatus.FULFILLED.value
     order.fulfilled_at = datetime.utcnow()
     order.note = result[:300]
+    # 代理分成：交付成功后才分（幂等键是 order_id，网关重推/管理员重复确认都不会重复给）
+    try:
+        from app.services import agent as agent_service
+
+        await agent_service.pay_commission(session, order)
+    except Exception as exc:  # noqa: BLE001 - 分成失败不能把已交付的订单搞成失败
+        logger.warning("代理分成失败（%s）：%s", order.order_no, exc)
     return result
 
 
@@ -650,6 +641,147 @@ async def create_order(
     await db.commit()
     await db.refresh(order)
     return _order_out(order)
+
+
+@router.post("/checkout", response_model=CheckoutOut, summary="商城一步下单并支付")
+async def checkout(
+    payload: CheckoutIn,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """商城「立即购买」：建单 + 直接给支付方式，不再让用户去账单页二次操作。
+
+    ``channel=balance`` 当场扣余额并交付（余额不足 402，且**不留下**待付订单）；
+    其余通道走易支付，返回二维码 / 跳转链接；通道不可用时订单留着等人工确认。
+    价格一律后端算，前端传什么金额都没用（代理折扣会自动生效）。
+    """
+    title, amount, snapshot = await _resolve_product(
+        db,
+        current_user,
+        OrderCreate(
+            kind=payload.kind,
+            target_id=payload.target_id,
+            bot_id=payload.bot_id,
+        ),
+    )
+    discount = await _discount_of(db, current_user)
+    if payload.bot_id and snapshot.get("scope", "bot") != "account":
+        snapshot = {**snapshot, "bot_id": payload.bot_id}
+
+    final_amount = round(amount, 2)
+
+    # 余额支付：先确认够不够，再建单——不够就别在库里留一张空订单
+    if payload.channel == "balance":
+        balance = await balance_of(db, current_user.id)
+        if final_amount > balance + 1e-9:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail=(
+                    f"余额不足：本单 {final_amount:.2f} 元，当前余额 {balance:.2f} 元，"
+                    f"还差 {round(final_amount - balance, 2):.2f} 元"
+                ),
+            )
+        order = Order(
+            order_no=Order.generate_no(),
+            user_id=current_user.id,
+            kind=payload.kind,
+            target_id=payload.target_id,
+            target_snapshot=json.dumps(snapshot, ensure_ascii=False),
+            title=title[:200],
+            amount=round(amount / discount, 2) if discount else amount,
+            discount=discount,
+            final_amount=final_amount,
+            status=OrderStatus.PENDING.value,
+            provider="balance",
+            channel="balance",
+        )
+        db.add(order)
+        await db.commit()
+        await db.refresh(order)
+        result = await _pay_with_balance(db, current_user, order)
+        # 余额支付必须自己提交：``_pay_with_balance`` 只改内存，不 commit，
+        # 漏了这一步整笔会随请求结束回滚（踩过：响应里额度已加，库里还是 0）
+        await db.commit()
+        await db.refresh(order)
+        await schedule_paid_mail(db, order)
+        return CheckoutOut(
+            ok=True,
+            mode="balance",
+            order_id=order.id,
+            order_no=order.order_no,
+            status=order.status,
+            title=order.title,
+            amount=final_amount,
+            channel="balance",
+            message=f"已用余额支付 {final_amount:.2f} 元：{result}",
+        )
+
+    order = Order(
+        order_no=Order.generate_no(),
+        user_id=current_user.id,
+        kind=payload.kind,
+        target_id=payload.target_id,
+        target_snapshot=json.dumps(snapshot, ensure_ascii=False),
+        title=title[:200],
+        amount=round(amount / discount, 2) if discount else amount,
+        discount=discount,
+        final_amount=final_amount,
+        status=OrderStatus.PENDING.value,
+        provider="yipay",
+        channel=payload.channel,
+    )
+    db.add(order)
+    await db.commit()
+    await db.refresh(order)
+
+    # 0 元的商品（活动/赠送）不走网关，直接交付
+    if final_amount <= 0:
+        result = await _pay_with_balance(db, current_user, order)
+        await db.commit()
+        await db.refresh(order)
+        return CheckoutOut(
+            ok=True,
+            mode="balance",
+            order_id=order.id,
+            order_no=order.order_no,
+            status=order.status,
+            title=order.title,
+            amount=0.0,
+            channel=payload.channel,
+            message=result,
+        )
+
+    try:
+        info = await _ask_gateway(order, db, payload.channel, request)
+    except Exception as exc:  # noqa: BLE001 - 网关挂了不能把订单搞丢
+        logger.warning("商城下单失败（%s）：%s", order.order_no, exc)
+        return CheckoutOut(
+            ok=True,
+            mode="manual",
+            order_id=order.id,
+            order_no=order.order_no,
+            status=order.status,
+            title=order.title,
+            amount=final_amount,
+            channel=payload.channel,
+            message="支付通道暂时不可用，订单已创建，请联系客服确认到账",
+        )
+
+    mode = info.get("mode", "qrcode")
+    return CheckoutOut(
+        ok=True,
+        mode=mode if mode in ("qrcode", "jump", "manual") else "qrcode",
+        order_id=order.id,
+        order_no=order.order_no,
+        status=order.status,
+        title=order.title,
+        amount=final_amount,
+        channel=info.get("channel") or payload.channel,
+        qr_text=info.get("qr_text"),
+        pay_url=info.get("pay_url"),
+        message=info.get("message", "付款后自动到账"),
+    )
 
 
 @router.get("/orders", response_model=list[OrderOut])

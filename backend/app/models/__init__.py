@@ -18,7 +18,7 @@ from app.models.plugin import (
     PluginStatus,
 )
 from app.models.openapi import OpenApiKey, OpenApiLog
-from app.models.agent import AgentBalanceLog, AgentCard, AgentLevel
+from app.models.agent import AgentBalanceLog, AgentCard, AgentCommission, AgentLevel
 from app.models.webhook import WebhookForward, WebhookLog
 from app.models.admin import Announcement, SystemConfig, UpdateLog
 from app.models.ai_chat import (
@@ -73,6 +73,7 @@ __all__ = [
     "AgentLevel",
     "AgentCard",
     "AgentBalanceLog",
+    "AgentCommission",
     "WebhookForward",
     "WebhookLog",
     "Announcement",

@@ -63,6 +63,32 @@ class RechargeOut(BaseModel):
     trade_no: Optional[str] = None
 
 
+class CheckoutIn(BaseModel):
+    """商城一步下单：选好通道（微信/支付宝/余额）直接付。"""
+
+    kind: str = Field(..., pattern="^(quota_package|agent_upgrade)$", description="商品类型")
+    target_id: int = Field(..., description="配额包 id / 代理等级 id")
+    bot_id: Optional[int] = Field(None, description="机器人专属配额包必须指定；账户共享包不用")
+    channel: str = Field(
+        "alipay", pattern="^(alipay|wxpay|qqpay|balance)$", description="alipay/wxpay/qqpay/balance"
+    )
+
+
+class CheckoutOut(BaseModel):
+    ok: bool = True
+    #: balance=余额已付并交付；qrcode=扫码；jump=跳转收银台；manual=等客服确认
+    mode: str = "qrcode"
+    order_id: int
+    order_no: str
+    status: str = "pending"
+    title: str = ""
+    amount: float = 0.0
+    channel: Optional[str] = None
+    qr_text: Optional[str] = None
+    pay_url: Optional[str] = None
+    message: str = ""
+
+
 class PayIn(BaseModel):
     provider: str = Field("manual", max_length=24)
     #: 易支付通道：alipay / wxpay / qqpay；留空用后台配置的默认通道

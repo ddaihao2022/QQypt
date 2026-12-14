@@ -1,4 +1,16 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, Text, ForeignKey, BigInteger
+from sqlalchemy import (
+    Column,
+    Integer,
+    String,
+    Float,
+    DateTime,
+    Boolean,
+    Text,
+    ForeignKey,
+    BigInteger,
+    Index,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from app.db.base import Base
@@ -67,3 +79,28 @@ class AgentBalanceLog(Base):
     description = Column(String(500))
     
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AgentCommission(Base):
+    """代理分成流水（按订单一条，幂等键是 order_id）。
+
+    钱是直接进代理**钱包余额**的（``ledger`` 里同样有一条 ``kind=commission``），
+    这张表只负责「哪一单、谁卖的、什么比例、分了多少」，给代理中心与客服对账用。
+    """
+
+    __tablename__ = "agent_commissions"
+    __table_args__ = (
+        UniqueConstraint("order_id", name="uq_agent_commission_order"),
+        Index("ix_agent_commission_agent", "agent_id", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), nullable=False)
+    #: 拿分成的代理（下单用户的上级）
+    agent_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    buyer_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    level_id = Column(Integer, ForeignKey("agent_levels.id", ondelete="SET NULL"), nullable=True)
+
+    rate = Column(Float, nullable=False, default=0.0)     # 分成比例（0.2 = 20%）
+    amount = Column(Float, nullable=False, default=0.0)   # 分成金额（元）
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

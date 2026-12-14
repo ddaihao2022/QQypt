@@ -17,6 +17,8 @@ export const authApi = {
       password: data.password,
       email: data.email || null,
       email_code: data.email_code || null,
+      // 代理邀请码（选填）：后端命中就绑定上级代理，无效码直接忽略、不报错
+      invite_code: data.invite_code || null,
       captcha: data.captcha || null,
     })
   },

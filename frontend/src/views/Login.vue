@@ -185,6 +185,22 @@
           </a-input-password>
         </a-form-item>
 
+        <!-- 邀请码（选填）：从代理邀请链接 ?invite=CODE 进来会自动填好 -->
+        <a-form-item name="invite_code">
+          <a-input
+            v-model:value="registerForm.invite_code"
+            size="large"
+            placeholder="邀请码（选填）"
+            :maxlength="16"
+            autocomplete="off"
+          >
+            <template #prefix><GiftOutlined class="field-icon" /></template>
+          </a-input>
+        </a-form-item>
+        <p class="invite-hint">
+          {{ inviteFilled ? '已从邀请链接自动填入邀请码' : '有代理邀请码就填上，没有可以留空' }}
+        </p>
+
         <a-button
           type="primary"
           html-type="submit"
@@ -244,7 +260,7 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { message } from 'ant-design-vue'
-import { LockOutlined, MailOutlined, UserOutlined } from '@ant-design/icons-vue'
+import { GiftOutlined, LockOutlined, MailOutlined, UserOutlined } from '@ant-design/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { authApi } from '@/api/auth'
@@ -288,7 +304,11 @@ const registerForm = ref({
   email_code: '',
   password: '',
   confirm: '',
+  // 代理邀请码（选填）：无效码后端会直接忽略，前端不做校验
+  invite_code: '',
 })
+// 邀请链接进来的：只用来换一句提示文案，不影响提交
+const inviteFilled = ref(false)
 
 // 补绑邮箱（老账号没有 email_verified 时登录会被拦下）
 const bindOpen = ref(false)
@@ -299,6 +319,35 @@ const bindIdentity = ref({ username: '', password: '' })
 const matchPassword = (_rule, value) => {
   if (value !== registerForm.value.password) return Promise.reject('两次输入不一致')
   return Promise.resolve()
+}
+
+// 邀请码清洗：后端是 8 位大写字母数字、注册 schema 上限 16 位；
+// 匹配时不区分大小写（后端会 upper），这里顺手统一成大写并截断
+const pickInviteCode = (raw) => {
+  const value = Array.isArray(raw) ? raw[0] : raw
+  const code = String(value || '').trim().toUpperCase().slice(0, 16)
+  return /^[A-Z0-9]+$/.test(code) ? code : ''
+}
+
+// 邀请链接 ?invite=CODE 自动填进「邀请码（选填）」；老链接可能被包在 redirect 里
+const applyInviteFromQuery = () => {
+  const query = route?.query || {}
+  let code = pickInviteCode(query.invite)
+  if (!code && typeof query.redirect === 'string') {
+    const hit = query.redirect.match(/[?&]invite=([^&#]+)/)
+    if (hit) {
+      try {
+        code = pickInviteCode(decodeURIComponent(hit[1]))
+      } catch (e) {
+        code = ''
+      }
+    }
+  }
+  if (!code) return
+  registerForm.value.invite_code = code
+  inviteFilled.value = true
+  // 带邀请码进来基本就是要注册：直接把表单切到注册，省一次点击
+  mode.value = 'register'
 }
 
 const afterAuth = () => {
@@ -420,6 +469,7 @@ const handleRegister = async () => {
       password: registerForm.value.password,
       email: registerForm.value.email.trim(),
       email_code: registerForm.value.email_code.trim(),
+      invite_code: registerForm.value.invite_code.trim() || null,
       captcha,
     })
     message.success('账号已创建')
@@ -454,6 +504,8 @@ const handleBind = async () => {
 }
 
 onMounted(async () => {
+  // 邀请链接优先：先填好邀请码（并切到注册），再去问后端的安全策略
+  applyInviteFromQuery()
   try {
     const { data } = await authApi.securityConfig()
     if (data) security.value = { ...security.value, ...data }
@@ -688,6 +740,14 @@ onBeforeUnmount(() => {
 
 .footnote a {
   color: var(--brand-blue);
+}
+
+/* 邀请码：选填项，提示行比普通表单项更轻，不抢主流程的注意力 */
+.invite-hint {
+  margin: -14px 0 16px;
+  font-size: 12px;
+  color: var(--brand-text-tertiary);
+  line-height: 1.6;
 }
 
 /* 邮箱验证码：输入框 + 按钮同一行，按钮不换行 */

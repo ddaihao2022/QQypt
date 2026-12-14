@@ -37,13 +37,10 @@ __all__ = [
     "POOL_ACCOUNT",
     "POOL_BOT",
     "POOL_UNLIMITED",
-    "account_expiry",
     "account_quotas_of",
     "balance_of",
     "charge_send",
     "ensure_account",
-    "extend_account_expiry",
-    "extend_bot_expiry",
     "grant",
     "purchased_remaining",
     "refund_send",
@@ -90,36 +87,27 @@ async def grant(
     messages: int,
     *,
     description: str = "",
-    expires_at: datetime | None = None,
 ) -> int:
     """入账（买账户级配额包 / 管理员调账）。返回变动后的余额。调用方负责 commit。
 
-    ``expires_at`` 是「额度有效期」：买包时传当前订阅到期日（没订阅就传购买日 + 天数）。
-    已经有一个更晚的有效期就保留更晚的——重复买不该把已有的有效期缩短；
-    传 ``None``（管理员调账）表示不动有效期。
+    额度包**不过期**（用户口径）：这里不再写有效期，``expires_at`` 列保留但恒为
+    ``NULL``；老数据里可能还有值，读取与扣费时一律忽略。
     """
     messages = int(messages)
     if messages <= 0:
         raise ValueError("入账额度必须为正")
 
     await ensure_account(session, user_id)
-    # 注意 ``CAST(:exp AS timestamp)``：NULL 参数在 CASE 里出现时 PG 推不出类型，
-    # asyncpg 会直接报 AmbiguousParameterError（踩过一次），显式 cast 才是稳的。
     row = (
         await session.execute(
             text(
                 "UPDATE account_quotas SET "
                 "  balance = balance + :n, "
                 "  total_granted = total_granted + :n, "
-                "  expires_at = CASE "
-                "    WHEN CAST(:exp AS timestamp) IS NULL THEN expires_at "
-                "    WHEN expires_at IS NULL THEN CAST(:exp AS timestamp) "
-                "    WHEN expires_at > CAST(:exp AS timestamp) THEN expires_at "
-                "    ELSE CAST(:exp AS timestamp) END, "
                 "  updated_at = now() "
                 "WHERE user_id = :uid RETURNING balance"
             ),
-            {"n": messages, "uid": user_id, "exp": expires_at},
+            {"n": messages, "uid": user_id},
         )
     ).first()
     after = int(row[0]) if row else messages
@@ -133,7 +121,7 @@ async def grant(
 async def try_consume_account(
     session: AsyncSession, user_id: int, messages: int = 1
 ) -> tuple[bool, int]:
-    """原子扣账户池。返回 ``(是否扣成功, 扣完后的余额)``；不够或已过期就一个都不扣。"""
+    """原子扣账户池。返回 ``(是否扣成功, 扣完后的余额)``；不够就一个都不扣。"""
     messages = max(1, int(messages))
     row = (
         await session.execute(
@@ -143,7 +131,6 @@ async def try_consume_account(
                 "  total_used = total_used + :n, "
                 "  updated_at = now() "
                 "WHERE user_id = :uid AND balance >= :n "
-                "  AND (expires_at IS NULL OR expires_at > now()) "
                 "RETURNING balance"
             ),
             {"n": messages, "uid": user_id},
@@ -154,68 +141,25 @@ async def try_consume_account(
     return True, int(row[0])
 
 
-async def account_expiry(session: AsyncSession, user_id: int) -> datetime | None:
-    """账户池的到期时间（None = 不过期 / 没账户）。"""
-    row = (
-        await session.execute(
-            text("SELECT expires_at FROM account_quotas WHERE user_id = :uid"),
-            {"uid": user_id},
-        )
-    ).first()
-    return row[0] if row else None
-
-
-async def extend_account_expiry(
-    session: AsyncSession, user_id: int, until: datetime
-) -> None:
-    """把账户池的到期时间顺延到 ``until``（只往后延，不动 ``None``=永久的）。
-
-    订阅续费时调用：额度有效期跟着订阅走，续了费就不该因为「有效期到了」被冻结。
-    """
-    await session.execute(
-        text(
-            "UPDATE account_quotas SET expires_at = :until, updated_at = now() "
-            "WHERE user_id = :uid AND expires_at IS NOT NULL AND expires_at < :until"
-        ),
-        {"uid": user_id, "until": until},
-    )
-
-
-async def extend_bot_expiry(session: AsyncSession, user_id: int, until: datetime) -> int:
-    """把该用户名下所有专属额度的到期时间顺延到 ``until``，返回改了几台。"""
-    result = await session.execute(
-        text(
-            "UPDATE bots SET quota_expires_at = :until "
-            "WHERE user_id = :uid AND quota_expires_at IS NOT NULL "
-            "  AND quota_expires_at < :until"
-        ),
-        {"uid": user_id, "until": until},
-    )
-    return int(result.rowcount or 0)
-
-
 async def snapshot(session: AsyncSession, user_id: int) -> dict:
     """账户页 / 商城要的口径。"""
     row = (
         await session.execute(
             text(
-                "SELECT balance, total_granted, total_used, expires_at "
+                "SELECT balance, total_granted, total_used "
                 "FROM account_quotas WHERE user_id = :uid"
             ),
             {"uid": user_id},
         )
     ).first()
-    expires_at = row[3] if row else None
-    now = datetime.utcnow()
     return {
         "scope": "account",
         "balance": int(row[0]) if row else 0,
         "total_granted": int(row[1]) if row else 0,
         "total_used": int(row[2]) if row else 0,
-        #: 额度有效期（跟着订阅到期日走；None = 不过期）
-        "expires_at": expires_at,
-        #: 过期后额度保留但不再参与扣费
-        "expired": bool(expires_at and expires_at <= now),
+        #: 额度包不过期（字段保留给前端兼容，恒为 null / false）
+        "expires_at": None,
+        "expired": False,
     }
 
 
@@ -273,52 +217,37 @@ async def charge_send(
     if bot_quota == 0:
         return True, POOL_UNLIMITED, ""
 
-    bot_expires = getattr(bot, "quota_expires_at", None)
-    bot_expired = bool(bot_expires and bot_expires <= now)
-
     # 1) 专属池：一条 SQL 判够不够并自增，过线就 rows=0
     #
     # 为什么不用 ORM update()：这里要同时拿到「扣完后的值」写回内存对象，
     # 而 ``UPDATE ... RETURNING`` 会把该行锁到本事务提交，读回的值一定是此刻的真相，
     # 直接赋给 ``bot.quota_used`` 不会和并发事件互相覆盖（对方得等我们提交）。
-    if not bot_expired:
-        row = (
-            await session.execute(
-                text(
-                    "UPDATE bots SET quota_used = COALESCE(quota_used, 0) + :n "
-                    "WHERE id = :bid AND quota > 0 "
-                    "  AND quota - COALESCE(quota_used, 0) >= :n "
-                    "  AND (quota_expires_at IS NULL OR quota_expires_at > now()) "
-                    "RETURNING quota_used"
-                ),
-                {"n": count, "bid": bot.id},
-            )
-        ).first()
-        if row is not None:
-            bot.quota_used = int(row[0])
-            return True, POOL_BOT, ""
+    row = (
+        await session.execute(
+            text(
+                "UPDATE bots SET quota_used = COALESCE(quota_used, 0) + :n "
+                "WHERE id = :bid AND quota > 0 "
+                "  AND quota - COALESCE(quota_used, 0) >= :n "
+                "RETURNING quota_used"
+            ),
+            {"n": count, "bid": bot.id},
+        )
+    ).first()
+    if row is not None:
+        bot.quota_used = int(row[0])
+        return True, POOL_BOT, ""
 
     # 2) 账户共享池
     ok, account_left = await try_consume_account(session, bot.user_id, count)
     if ok:
         return True, POOL_ACCOUNT, ""
 
-    account_expires = await account_expiry(session, bot.user_id)
     remain = _remaining(bot)
     reason = (
         f"机器人额度不足（已用 {used}/{bot_quota}，余 {remain} 条），"
         f"账户共享额度也不足（剩 {account_left} 条）："
         "充值或购买额度包后自动恢复"
     )
-    frozen = []
-    if bot_expired:
-        frozen.append(f"机器人专属额度已于 {bot_expires:%Y-%m-%d} 到期（{bot_quota - used} 条被冻结）")
-    if account_expires and account_expires <= now and account_left > 0:
-        frozen.append(
-            f"账户共享额度已于 {account_expires:%Y-%m-%d} 到期（{account_left} 条被冻结）"
-        )
-    if frozen:
-        reason += "；" + "，".join(frozen) + "。额度有效期跟随订阅，续费后自动顺延"
     return False, "", reason
 
 

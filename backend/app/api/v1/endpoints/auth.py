@@ -216,6 +216,17 @@ async def register(
         balance=0.0,
     )
     db.add(new_user)
+    await db.flush()
+
+    # 邀请码：带上就绑定上级代理。无效/过期码静默忽略——注册不该因为一个错码失败
+    if user_data.invite_code:
+        try:
+            from app.services import agent as agent_service
+
+            await agent_service.bind_invite(db, new_user, user_data.invite_code)
+        except Exception as exc:  # noqa: BLE001 - 绑定失败不影响注册
+            logger.warning("绑定邀请码失败（%s）：%s", user_data.invite_code, exc)
+
     await db.commit()
     await db.refresh(new_user)
     return new_user

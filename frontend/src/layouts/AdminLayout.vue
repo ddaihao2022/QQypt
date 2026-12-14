@@ -70,6 +70,10 @@
           <WalletOutlined />
           <span>资金管理</span>
         </a-menu-item>
+        <a-menu-item key="/admin/agents" @click="go('/admin/agents')">
+          <TeamOutlined />
+          <span>代理与分成</span>
+        </a-menu-item>
         <a-menu-item key="/admin/ai-audit" @click="go('/admin/ai-audit')">
           <FileSearchOutlined />
           <span>AI 内容审计</span>
@@ -125,6 +129,7 @@ import {
   RobotOutlined,
   SafetyOutlined,
   SettingOutlined,
+  TeamOutlined,
   UserOutlined,
   WalletOutlined,
 } from '@ant-design/icons-vue'
