@@ -92,14 +92,28 @@
             />
           </a-form-item>
 
-          <a-form-item label="知识库文件">
+          <a-form-item label="知识库">
+            <div class="kb-head">
+              <a-switch :checked="form.knowledge_enabled" @change="toggleKnowledge" />
+              <span :class="['kb-state', form.knowledge_enabled ? 'on' : 'off']">
+                {{ form.knowledge_enabled ? '已启用' : '未启用' }}
+              </span>
+              <span v-if="form.knowledge_enabled" class="kb-mode">
+                当前 {{ totalChars.toLocaleString() }} 字 ·
+                {{ totalChars > fullInjectLimit ? '关键词检索模式' : '全量拼接模式' }}
+              </span>
+            </div>
+            <div v-if="!form.knowledge_enabled" class="kb-off-tip">
+              未启用时知识库内容<b>不会</b>发给模型，不产生额外消耗。开启前请确认下方提醒。
+            </div>
+
             <a-upload
               :custom-request="uploadFile"
               :show-upload-list="false"
               :accept="acceptTypes"
-              :disabled="uploading"
+              :disabled="uploading || !form.knowledge_enabled"
             >
-              <a-button :loading="uploading">
+              <a-button :loading="uploading" :disabled="!form.knowledge_enabled">
                 <UploadOutlined />
                 上传文件
               </a-button>
@@ -288,9 +302,9 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, nextTick } from 'vue'
+import { ref, reactive, computed, onMounted, nextTick, h } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { message } from 'ant-design-vue'
+import { message, Modal } from 'ant-design-vue'
 import { FileTextOutlined, UploadOutlined } from '@ant-design/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { detailText } from '@/api'
@@ -334,6 +348,49 @@ const uploading = ref(false)
 const totalChars = ref(0)
 const acceptTypes = '.txt,.md,.markdown,.csv,.json,.yml,.yaml,.pdf,.docx,.xlsx'
 const acceptLabel = 'txt / md / csv / json / pdf / docx / xlsx'
+//: 和后端 knowledge_rag.FULL_INJECT_LIMIT 保持一致：超过它就走检索
+const fullInjectLimit = 8000
+
+/** 开知识库要花更多 token，必须让人明确点一次同意 */
+function toggleKnowledge(checked) {
+  if (!checked) {
+    form.knowledge_enabled = false
+    return
+  }
+
+  const chars = totalChars.value
+  const modeText =
+    chars > fullInjectLimit
+      ? `当前资料 ${chars.toLocaleString()} 字，已超过 ${fullInjectLimit.toLocaleString()} 字阈值：` +
+        `会走「关键词检索」，每轮只发送命中的几段，消耗相对可控，但可能漏掉部分资料。`
+      : `当前资料 ${chars.toLocaleString()} 字，未超过 ${fullInjectLimit.toLocaleString()} 字阈值：` +
+        `会全量拼进提示词，每一轮对话的输入都要多带这么多字。`
+
+  Modal.confirm({
+    title: '⚠️ 启用知识库会显著增加 token 消耗',
+    width: 500,
+    okText: '我已知晓，启用',
+    okType: 'danger',
+    cancelText: '先不开',
+    content: h('div', { style: 'line-height:1.9;font-size:13px' }, [
+      h(
+        'p',
+        { style: 'margin:0 0 10px' },
+        '开启后，每一轮对话都会把知识库内容一并发给模型。按当前模型定价，额度消耗通常是原来的 5–10 倍。'
+      ),
+      h('p', { style: 'margin:0 0 10px;color:#f59e0b;font-weight:600' }, modeText),
+      h(
+        'p',
+        { style: 'margin:0;color:#5b6472' },
+        '建议：只保留真正会被问到的资料。不用的文件删掉，消耗立刻降下来。'
+      ),
+    ]),
+    onOk: () => {
+      form.knowledge_enabled = true
+      message.success('已启用知识库，记得点「保存配置」')
+    },
+  })
+}
 
 const form = reactive({
   enabled: false,
@@ -346,6 +403,7 @@ const form = reactive({
   blocked_text: '',
   scenes: 'group,c2c',
   stream_mode: 'auto',
+  knowledge_enabled: false,
   context_turns: 6,
   max_tokens: 800,
   temperature: 0.7,
@@ -436,6 +494,7 @@ async function save() {
       fallback: form.fallback,
       error_text: form.error_text,
       blocked_text: form.blocked_text,
+      knowledge_enabled: form.knowledge_enabled,
       scenes: form.scenes || 'group,c2c',
       stream_mode: form.stream_mode || 'auto',
       context_turns: form.context_turns,
@@ -676,5 +735,36 @@ onMounted(load)
   margin-top: 8px;
   font-size: 12px;
   color: var(--brand-text-secondary);
+}
+.kb-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+.kb-state {
+  font-size: 13px;
+  font-weight: 600;
+}
+.kb-state.on {
+  color: #10b981;
+}
+.kb-state.off {
+  color: var(--brand-text-secondary);
+}
+.kb-mode {
+  font-size: 12px;
+  color: var(--brand-text-secondary);
+}
+.kb-off-tip {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fff8e6;
+  border: 1px solid #ffe4b3;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: #8a6d3b;
 }
 </style>

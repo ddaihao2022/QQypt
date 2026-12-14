@@ -20,6 +20,10 @@ class AIBotConfigIn(BaseModel):
     #: 回复命中拦截词时用来替换的话术（留空用平台默认）
     blocked_text: Optional[str] = None
 
+    #: 是否启用知识库。关闭时一个字都不拼进提示词 —— 这是成本开关，
+    #: 前端开启时必须弹窗确认（每轮对话都会多花几倍 token）
+    knowledge_enabled: bool = False
+
     #: 生效场景，逗号分隔
     scenes: str = Field("group,c2c", max_length=32)
 

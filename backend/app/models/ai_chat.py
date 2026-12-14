@@ -206,6 +206,36 @@ class AIKnowledgeFile(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class AIKnowledgeChunk(Base):
+    """知识库分块，供大知识库做关键词检索。
+
+    为什么存 tokens：检索时如果每次都把几十万字重新分词，一次对话要多花几百毫秒。
+    上传时算好存下来，检索只做集合运算，几千块也是毫秒级。
+    """
+
+    __tablename__ = "ai_knowledge_chunks"
+    __table_args__ = (
+        Index("ix_ai_chunk_bot", "bot_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    bot_id = Column(
+        Integer, ForeignKey("bots.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    file_id = Column(
+        Integer,
+        ForeignKey("ai_knowledge_files.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    #: 在文件内的序号，拼回去时按它排序
+    idx = Column(Integer, default=0, nullable=False)
+    text = Column(Text, nullable=False)
+    chars = Column(Integer, default=0, nullable=False)
+    #: 空格分隔的检索词（中文 2-gram + 英文单词），检索时直接 split
+    tokens = Column(Text, nullable=True)
+
+
 class BotAIConfig(Base):
     """机器人级的 AI 对话配置。
 
@@ -228,6 +258,11 @@ class BotAIConfig(Base):
     system_prompt = Column(Text, nullable=True)
     #: 简易知识库：直接拼进 system，适合几十条以内的问答
     knowledge = Column(Text, nullable=True)
+
+    #: 是否把「知识库文件 + 手填说明」拼进提示词。
+    #: 默认关：上传资料的人往往没意识到每轮对话都要把这些内容发一遍，
+    #: 成本能差 5-10 倍。前端开启时必须弹窗确认。
+    knowledge_enabled = Column(Boolean, default=False, nullable=False)
     #: 群里第一次被叫到时的招呼语（可选）
     greeting = Column(Text, nullable=True)
     #: 命中每日上限时的兜底话术

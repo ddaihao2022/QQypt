@@ -29,6 +29,7 @@ from app.api.deps import get_current_admin, get_current_user
 from app.db.base import get_db
 from app.models.ai_chat import (
     AICreditPack,
+    AIKnowledgeChunk,
     AIKnowledgeFile,
     AIModel,
     AIUsageLog,
@@ -346,6 +347,29 @@ async def get_personas(user: User = Depends(get_current_user)):
     return ai_personas.list_personas()
 
 
+def _store_chunks(db, bot_id: int, file_id: int, text: str) -> int:
+    """把提取出的正文切块入库，供大知识库检索用。
+
+    小知识库用不到这些块（走全量拼接），但还是存：
+    资料是会长大的，等超过阈值再回头给历史文件补切块，代码要多一堆补数据逻辑。
+    """
+    from app.services import knowledge_rag
+
+    chunks = knowledge_rag.split_text(text)
+    for i, piece in enumerate(chunks):
+        db.add(
+            AIKnowledgeChunk(
+                bot_id=bot_id,
+                file_id=file_id,
+                idx=i,
+                text=piece,
+                chars=len(piece),
+                tokens=knowledge_rag.tokens_to_str(piece),
+            )
+        )
+    return len(chunks)
+
+
 @router.get("/bots/{bot_id}/ai/knowledge", summary="知识库文件列表")
 async def list_knowledge(
     bot_id: int,
@@ -411,6 +435,8 @@ async def upload_knowledge(
         content=text,
     )
     db.add(row)
+    await db.flush()          # 先拿到 id，切块要引用它
+    _store_chunks(db, bot.id, row.id, text)
     await db.commit()
     await db.refresh(row)
 
@@ -442,6 +468,8 @@ async def upload_knowledge_batch(
 
     results = []
     ok_count = 0
+    pending: list[tuple[AIKnowledgeFile, str]] = []
+
     for item in files[:100]:  # 防一次传几千个把内存打满
         name = Path(item.filename or "未命名").name[:200]
         raw = await item.read()
@@ -452,20 +480,26 @@ async def upload_knowledge_batch(
             continue
 
         ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
-        db.add(
-            AIKnowledgeFile(
-                bot_id=bot.id,
-                filename=name,
-                ext=ext[:16],
-                size_bytes=len(raw),
-                chars=len(text),
-                content=text,
-            )
+        row = AIKnowledgeFile(
+            bot_id=bot.id,
+            filename=name,
+            ext=ext[:16],
+            size_bytes=len(raw),
+            chars=len(text),
+            content=text,
         )
+        db.add(row)
+        pending.append((row, text))
         ok_count += 1
         results.append(
             {"filename": name, "ok": True, "chars": len(text), "size_bytes": len(raw)}
         )
+
+    # 一次性 flush 拿到所有 id，再统一切块（每个文件单独 flush 会多出 N 次往返）
+    if pending:
+        await db.flush()
+        for row, text in pending:
+            _store_chunks(db, bot.id, row.id, text)
 
     await db.commit()
     logger.info("机器人 %s 批量上传 %s 个文件，成功 %s", bot.id, len(results), ok_count)

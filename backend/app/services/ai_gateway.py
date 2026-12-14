@@ -192,34 +192,51 @@ def system_text(cfg: BotAIConfig, files_text: str = "") -> str:
 MAX_SYSTEM_CHARS = 30_000
 
 
-async def build_system_text(session: AsyncSession, cfg: BotAIConfig) -> str:
-    """带上知识库文件的完整系统提示词。
+async def build_system_text(
+    session: AsyncSession, cfg: BotAIConfig, query: str = ""
+) -> str:
+    """带上知识库的完整系统提示词。
 
-    文件正文单独存表（体量大），所以每次对话都要查一次；
-    查的是 ``(bot_id, created_at)`` 索引，开销可接受。
+    两个成本开关：
+
+    1. **知识库关着就一个字都不拼** —— 上传了资料但没打算用的人很多，
+       全量拼 10 万字的资料，每轮对话的输入 token 能到 10 万以上；
+    2. **按体量自动选全量还是检索** —— 小知识库全量（检索会漏信息），
+       大知识库切块检索（全量必然被截断，等于后面的没传）。
     """
-    from app.models.ai_chat import AIKnowledgeFile
+    from app.services import knowledge_rag
 
-    rows = (
-        await session.execute(
-            select(AIKnowledgeFile)
-            .where(AIKnowledgeFile.bot_id == cfg.bot_id)
-            .order_by(AIKnowledgeFile.id.asc())
-        )
-    ).scalars().all()
+    files_text = ""
+    if getattr(cfg, "knowledge_enabled", False):
+        total = await knowledge_rag.total_chars(session, cfg.bot_id)
 
-    if rows:
-        chunks = []
-        for r in rows:
-            chunks.append(f"#### {r.filename}\n{(r.content or '').strip()}")
-        files_text = "\n\n".join(chunks)
-    else:
-        files_text = ""
+        if total <= knowledge_rag.FULL_INJECT_LIMIT:
+            from app.models.ai_chat import AIKnowledgeFile
+
+            rows = (
+                await session.execute(
+                    select(AIKnowledgeFile)
+                    .where(AIKnowledgeFile.bot_id == cfg.bot_id)
+                    .order_by(AIKnowledgeFile.id.asc())
+                )
+            ).scalars().all()
+            if rows:
+                files_text = "\n\n".join(
+                    f"#### {r.filename}\n{(r.content or '').strip()}" for r in rows
+                )
+        else:
+            files_text = await knowledge_rag.retrieve(session, cfg.bot_id, query)
+            if not files_text:
+                logger.info(
+                    "机器人 %s 知识库 %s 字，本次提问没检索到相关内容",
+                    cfg.bot_id,
+                    total,
+                )
 
     text = system_text(cfg, files_text)
     if len(text) > MAX_SYSTEM_CHARS:
         logger.warning(
-            "机器人 %s 的知识库过长（%s 字），已截断到 %s",
+            "机器人 %s 的提示词过长（%s 字），已截断到 %s",
             cfg.bot_id,
             len(text),
             MAX_SYSTEM_CHARS,
@@ -500,7 +517,7 @@ async def answer(
     history = _history_of(key, turns)
 
     messages: list[dict] = [
-        {"role": "system", "content": await build_system_text(session, cfg)},
+        {"role": "system", "content": await build_system_text(session, cfg, content)},
         *history,
         {"role": "user", "content": content},
     ]
@@ -611,7 +628,7 @@ async def preview(
         return {"ok": False, "error": "平台上没有启用的模型", "answer": ""}
 
     messages = [
-        {"role": "system", "content": await build_system_text(session, cfg)},
+        {"role": "system", "content": await build_system_text(session, cfg, content)},
         {"role": "user", "content": (text or "").strip()[: int(cfg.max_input_chars or 500)]},
     ]
     started = time.perf_counter()
@@ -800,7 +817,7 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
     key = _hkey(bot.id, msg.scene, msg.user_openid or msg.group_openid)
     turns = int(cfg.context_turns or 0)
     messages: list[dict] = [
-        {"role": "system", "content": await build_system_text(session, cfg)},
+        {"role": "system", "content": await build_system_text(session, cfg, text)},
         *_history_of(key, turns),
         {"role": "user", "content": content},
     ]
@@ -959,7 +976,7 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
         return
 
     messages = [
-        {"role": "system", "content": await build_system_text(session, cfg)},
+        {"role": "system", "content": await build_system_text(session, cfg, text)},
         {
             "role": "user",
             "content": (text or "").strip()[: int(cfg.max_input_chars or 500)],

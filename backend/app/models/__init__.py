@@ -25,6 +25,7 @@ from app.models.ai_chat import (
     AICreditAccount,
     AICreditLog,
     AICreditPack,
+    AIKnowledgeChunk,
     AIKnowledgeFile,
     AIModel,
     AIUsageLog,
@@ -96,4 +97,5 @@ __all__ = [
     "AIUsageLog",
     "BotAIConfig",
     "AIKnowledgeFile",
+    "AIKnowledgeChunk",
 ]
