@@ -130,13 +130,33 @@
         <div v-if="!files.length && !listLoading" class="empty">还没有上传任何文件</div>
 
         <a-alert
-          v-if="totalChars > 20000"
+          v-if="totalChars > fullInjectLimit"
+          type="info"
+          show-icon
+          class="tip"
+          :message="`共 ${totalChars.toLocaleString()} 字，已超过 ${fullInjectLimit.toLocaleString()} 字阈值，自动切换为「关键词检索」`"
+          description="每轮对话只把命中的几段发给模型，消耗可控，但可能漏掉部分资料。"
+        />
+        <a-alert
+          v-else-if="totalChars > 0"
+          type="success"
+          show-icon
+          class="tip"
+          :message="`共 ${totalChars.toLocaleString()} 字，未超过 ${fullInjectLimit.toLocaleString()} 字阈值，走「全量拼接」`"
+          description="每轮对话都会带上全部资料，回答最准，但 token 消耗也更高。"
+        />
+        <a-alert
+          v-if="totalChars > 0 && !knowledgeEnabled"
           type="warning"
           show-icon
           class="tip"
-          :message="`资料共 ${totalChars.toLocaleString()} 字，拼进提示词时会被截断到 3 万字`"
-          description="文件越杂，模型越抓不住重点。建议只留真正会被问到的部分。"
-        />
+          message="知识库还没有启用"
+          description="资料已上传并完成切块，但机器人的「启用知识库」开关是关的，AI 回答时不会引用它们。"
+        >
+          <template #action>
+            <a-button size="small" type="primary" @click="goBotAI">去开启</a-button>
+          </template>
+        </a-alert>
       </a-card>
     </template>
 
@@ -146,6 +166,7 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import {
   FileAddOutlined,
@@ -159,6 +180,8 @@ import { aiChatApi } from '@/api/aiChat'
 import { botsApi } from '@/api/bots'
 import { formatDateTime } from '@/utils/time'
 
+const router = useRouter()
+
 const ACCEPT_EXTS = [
   '.txt', '.md', '.markdown', '.csv', '.json',
   '.yml', '.yaml', '.pdf', '.docx', '.xlsx',
@@ -167,6 +190,8 @@ const acceptTypes = ACCEPT_EXTS.join(',')
 const acceptLabel = 'txt / md / csv / json / yml / pdf / docx / xlsx'
 //: 一批最多传几个：太多了请求体过大，太小了来回次数多
 const BATCH_SIZE = 10
+//: 和后端 knowledge_rag.FULL_INJECT_LIMIT 一致
+const fullInjectLimit = 8000
 
 const bots = ref([])
 const botsLoading = ref(false)
@@ -175,6 +200,8 @@ const botId = ref(null)
 const files = ref([])
 const totalChars = ref(0)
 const listLoading = ref(false)
+//: 这台机器人的知识库开关状态（在「AI 对话」页控制）
+const knowledgeEnabled = ref(false)
 
 const fileInput = ref(null)
 const dirInput = ref(null)
@@ -241,7 +268,20 @@ async function loadList() {
   } finally {
     listLoading.value = false
   }
+  loadToggle()
 }
+
+/** 顺手读一下开关状态：传了资料却没开，是最常见的「为什么 AI 没用上」 */
+async function loadToggle() {
+  try {
+    const { data } = await aiChatApi.getConfig(botId.value)
+    knowledgeEnabled.value = !!data.knowledge_enabled
+  } catch (e) {
+    knowledgeEnabled.value = false
+  }
+}
+
+const goBotAI = () => router.push(`/bots/${botId.value}/ai`)
 
 function onBotChange(v) {
   localStorage.setItem('ai-kb-bot', String(v))
