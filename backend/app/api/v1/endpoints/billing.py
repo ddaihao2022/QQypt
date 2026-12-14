@@ -443,11 +443,22 @@ async def _mark_paid_and_fulfill(session: AsyncSession, order: Order) -> str:
         last = (order.note or "").strip()
         return f"订单已履约，未重复交付（上次结果：{last}）" if last else "订单已履约，未重复交付"
 
-    if order.kind not in (
-        OrderKind.RECHARGE.value,
-        OrderKind.PLAN.value,
-        OrderKind.AI_PACK.value,
-    ) and order.final_amount > 0:
+    # 这笔是不是「已经通过网关付过钱了」：有支付信息（二维码/跳转/网关单号）就说明
+    # 钱是从网关进来的，绝不能再从钱包扣一次——否则用户被扣两遍（额度包/插件曾踩中）。
+    paid_by_gateway = bool(getattr(order, "pay_info", None) or getattr(order, "trade_no", None)) and (
+        (order.provider or "") != "manual"
+    )
+
+    if (
+        order.kind
+        not in (
+            OrderKind.RECHARGE.value,
+            OrderKind.PLAN.value,
+            OrderKind.AI_PACK.value,
+        )
+        and order.final_amount > 0
+        and not paid_by_gateway
+    ):
         try:
             await debit(
                 session,
