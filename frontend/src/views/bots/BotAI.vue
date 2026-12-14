@@ -208,6 +208,20 @@
             </a-col>
           </a-row>
 
+          <a-form-item label="话题边界">
+            <div class="policy-box">
+              <div class="policy-title">
+                <SafetyCertificateOutlined />
+                已内置敏感话题保护（平台统一，不可关闭）
+              </div>
+              <div class="policy-body">
+                成本、毛利、利润、进货价、底价、内部决策、商业机密、其他客户信息、员工薪资、服务器配置、数据库、密钥、源码
+                —— 问到这些时，AI 统一回答「这块不方便对外说明，具体可以联系客服了解」，
+                <b>即使知识库里有这些内容也不会念出来</b>。
+              </div>
+            </div>
+          </a-form-item>
+
           <a-divider orientation="left">兜底话术</a-divider>
 
           <a-form-item label="每日上限话术">
@@ -305,7 +319,7 @@
 import { ref, reactive, computed, onMounted, nextTick, h } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
-import { FileTextOutlined, UploadOutlined } from '@ant-design/icons-vue'
+import { FileTextOutlined, SafetyCertificateOutlined, UploadOutlined } from '@ant-design/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { detailText } from '@/api'
 import { useAuthStore } from '@/stores/auth'
@@ -766,5 +780,25 @@ onMounted(load)
   font-size: 12.5px;
   line-height: 1.7;
   color: #8a6d3b;
+}
+.policy-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f0f7ff;
+  border: 1px solid #d6e6ff;
+}
+.policy-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #146bff;
+  margin-bottom: 6px;
+}
+.policy-body {
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: #4a5566;
 }
 </style>

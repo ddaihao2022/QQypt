@@ -123,7 +123,12 @@ async def main() -> None:
         db.add(bot)
         await db.flush()
         cfg = BotAIConfig(
-            bot_id=bot.id, enabled=True, system_prompt="你是客服助手", knowledge=""
+            bot_id=bot.id,
+            enabled=True,
+            system_prompt="你是客服助手",
+            knowledge="",
+            # 开关默认关：不显式打开，知识库不会被拼进提示词
+            knowledge_enabled=True,
         )
         db.add(cfg)
         await db.commit()
@@ -145,6 +150,16 @@ async def main() -> None:
             check("prompt 含知识库文件名", "退款政策.txt" in text, text[:80])
             check("prompt 含知识库正文", "7 天内可无理由退款" in text)
             check("prompt 含防编造约束", "不要编造" in text)
+            check(
+                "prompt 含敏感话题边界",
+                "话题边界" in text and "成本" in text and "不方便对外说明" in text,
+                text[-120:],
+            )
+            check(
+                "话题边界排在最后（结论处更管用）",
+                text.rstrip().endswith("建议联系客服即可。") or "联系客服即可" in text[-60:],
+                text[-60:],
+            )
 
             # 手填 knowledge 和文件要能共存
             cfg.knowledge = "营业时间 9:00-18:00"
