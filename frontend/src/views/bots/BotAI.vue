@@ -64,9 +64,24 @@
                 allow-clear
                 @change="applyPersona"
               >
-                <a-select-option v-for="p in personas" :key="p.code" :value="p.code">
-                  {{ p.icon }} {{ p.name }}
-                </a-select-option>
+                <a-select-opt-group label="业务场景">
+                  <a-select-option
+                    v-for="p in businessPersonas"
+                    :key="p.code"
+                    :value="p.code"
+                  >
+                    {{ p.icon }} {{ p.name }}
+                  </a-select-option>
+                </a-select-opt-group>
+                <a-select-opt-group label="角色扮演">
+                  <a-select-option
+                    v-for="p in roleplayPersonas"
+                    :key="p.code"
+                    :value="p.code"
+                  >
+                    {{ p.icon }} {{ p.name }}
+                  </a-select-option>
+                </a-select-opt-group>
               </a-select>
               <span class="hint">{{ personaHint }}</span>
             </div>
@@ -301,6 +316,12 @@ const testCard = ref(null)
 // 人设模板
 const personas = ref([])
 const personaCode = ref(undefined)
+const businessPersonas = computed(() =>
+  personas.value.filter((p) => (p.category || 'business') === 'business')
+)
+const roleplayPersonas = computed(() =>
+  personas.value.filter((p) => p.category === 'roleplay')
+)
 const personaHint = computed(() => {
   const p = personas.value.find((x) => x.code === personaCode.value)
   return p ? p.desc : '模板只是起点，选中后可以随便改'
