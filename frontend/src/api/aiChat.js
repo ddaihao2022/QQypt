@@ -29,6 +29,15 @@ export const aiChatApi = {
       timeout: 60000,
     })
   },
+  // 一次传多个文件（同一个字段名 files 重复 append）
+  uploadKnowledgeBatch(botId, files) {
+    const form = new FormData()
+    for (const f of files) form.append('files', f)
+    return api.post(`/v1/bots/${botId}/ai/knowledge/batch`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 180000,
+    })
+  },
   deleteKnowledge(botId, fileId) {
     return api.delete(`/v1/bots/${botId}/ai/knowledge/${fileId}`)
   },

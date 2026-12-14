@@ -426,6 +426,57 @@ async def upload_knowledge(
     }
 
 
+@router.post("/bots/{bot_id}/ai/knowledge/batch", summary="批量上传知识库文件")
+async def upload_knowledge_batch(
+    bot_id: int,
+    files: list[UploadFile] = File(...),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """一次传多个文件（选文件夹时会一次给几十个）。
+
+    逐个提取、**单个失败不影响其他** —— 一批里有一个不支持的格式，
+    不该让另外九个白传。
+    """
+    bot = await _owned_bot(bot_id, user, db)
+
+    results = []
+    ok_count = 0
+    for item in files[:100]:  # 防一次传几千个把内存打满
+        name = Path(item.filename or "未命名").name[:200]
+        raw = await item.read()
+        try:
+            text = knowledge_extract.extract(name, raw)
+        except knowledge_extract.ExtractError as exc:
+            results.append({"filename": name, "ok": False, "error": str(exc)})
+            continue
+
+        ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+        db.add(
+            AIKnowledgeFile(
+                bot_id=bot.id,
+                filename=name,
+                ext=ext[:16],
+                size_bytes=len(raw),
+                chars=len(text),
+                content=text,
+            )
+        )
+        ok_count += 1
+        results.append(
+            {"filename": name, "ok": True, "chars": len(text), "size_bytes": len(raw)}
+        )
+
+    await db.commit()
+    logger.info("机器人 %s 批量上传 %s 个文件，成功 %s", bot.id, len(results), ok_count)
+    return {
+        "ok": ok_count > 0,
+        "ok_count": ok_count,
+        "fail_count": len(results) - ok_count,
+        "results": results,
+    }
+
+
 @router.delete("/bots/{bot_id}/ai/knowledge/{file_id}", summary="删除知识库文件")
 async def delete_knowledge(
     bot_id: int,

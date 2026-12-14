@@ -21,10 +21,14 @@
       <span>会话</span>
     </a-menu-item>
 
-    <a-menu-item key="/ai">
-      <ThunderboltOutlined />
-      <span>AI 对话</span>
-    </a-menu-item>
+    <a-sub-menu key="ai">
+      <template #title>
+        <ThunderboltOutlined />
+        <span>AI 对话</span>
+      </template>
+      <a-menu-item key="/ai">对话概览</a-menu-item>
+      <a-menu-item key="/ai/knowledge">知识库</a-menu-item>
+    </a-sub-menu>
 
     <a-sub-menu key="billing">
       <template #title>

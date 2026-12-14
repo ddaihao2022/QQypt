@@ -171,6 +171,39 @@ async def main() -> None:
             text4 = await build_system_text(db, cfg)
             check("删除后不再包含文件内容", "退款政策.txt" not in text4)
 
+            # ---------------------------------------------- 批量上传
+            print("\n[4] 批量上传：一个失败不影响其他")
+            from io import BytesIO
+
+            from starlette.datastructures import UploadFile as StarletteUploadFile
+
+            from app.api.v1.endpoints.ai_chat import upload_knowledge_batch
+
+            def up(name: str, content: bytes) -> StarletteUploadFile:
+                return StarletteUploadFile(filename=name, file=BytesIO(content))
+
+            result = await upload_knowledge_batch(
+                bot_id=bot.id,
+                files=[
+                    up("政策.txt", "退款：7 天内可退".encode()),
+                    up("坏文件.zip", b"PK\x03\x04"),
+                    up("手册.md", "# 产品手册\n支持多机器人".encode()),
+                ],
+                user=user,
+                db=db,
+            )
+            check("成功 2 个", result["ok_count"] == 2, str(result["ok_count"]))
+            check("失败 1 个", result["fail_count"] == 1, str(result["fail_count"]))
+            errs = [r for r in result["results"] if not r["ok"]]
+            check("失败项带原因", errs and "压缩包" in errs[0]["error"], str(errs[:1]))
+
+            rows = (
+                await db.execute(
+                    select(AIKnowledgeFile).where(AIKnowledgeFile.bot_id == bot.id)
+                )
+            ).scalars().all()
+            check("两个成功的都入库", len(rows) == 2, str(len(rows)))
+
         finally:
             await db.execute(delete(AIKnowledgeFile).where(AIKnowledgeFile.bot_id == bot.id))
             await db.execute(delete(BotAIConfig).where(BotAIConfig.bot_id == bot.id))
