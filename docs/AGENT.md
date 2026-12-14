@@ -80,7 +80,7 @@ POST /api/v1/billing/checkout
 | `agent_levels` | 已有：`name / discount / price / commission_rate / priority / enabled` |
 | `users.agent_id` | 已有：上级代理（注册时用邀请码绑定） |
 | `users.agent_level_id` | 已有：代理自己的等级 |
-| `users.invite_code` | **新增**：注册邀请码（唯一、8 位大写字母数字），代理首次进代理中心时懒生成 |
+| `users.invite_code` | **新增**：注册邀请码（唯一、8 位大写字母数字）；`GET /agent/me` **不会**自动生成（可能返回 `null`），代理中心页首次进入时前端调 `POST /agent/invite-code` 生成 |
 | `agent_commissions` | **新增**：`order_id / agent_id / buyer_id / level_id / rate / amount / created_at` |
 
 ### 分成规则
@@ -91,6 +91,17 @@ POST /api/v1/billing/checkout
 - 比例：下单用户 `agent_id` 指向的代理，其 `agent_level_id` 对应等级的 `commission_rate`；
 - 金额：`round(final_amount * rate, 2)`，进代理**钱包余额**（`ledger.kind="commission"`，可直接提现/消费），
   同时写一条 `agent_commissions`，`orders.note` 追加「代理分成 X 元」以免客服对不上账。
+
+### **折扣只给代理本人（拿货价），不传导给下级**（2026-12-14 定稿）
+
+| 谁下单 | 实付 | 代理收益 |
+|---|---|---|
+| 代理本人 | `原价 × 自己等级折扣`（9.5 / 9 / 8.5 折） | 差价（自己就是买家） |
+| 下级用户 | **原价**（`discount = 1.0`） | `final_amount × 等级 commission_rate` |
+
+两条腿合计才是代理收入。如果下级也打折、代理还拿分成，等于双重让利，毛利撑不住。
+要改成「下级享折扣」只需在 `_discount_of()` 里查不到自己等级时回落到 `user.agent_id` 的等级——
+那属于定价策略变更，不是缺陷。**前端只需展示后端返回的 `final_amount`，不需要为这条改代码。**
 
 ### 端点
 

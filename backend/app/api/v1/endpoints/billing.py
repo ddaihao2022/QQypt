@@ -121,7 +121,17 @@ async def payment_config(session: AsyncSession) -> dict:
 
 
 async def _discount_of(session: AsyncSession, user: User) -> float:
-    """代理等级折扣；没有等级就是 1.0。"""
+    """下单折扣：**只看下单人自己的代理等级**，没有等级就是 1.0。
+
+    折扣**不传导给下级**，这是有意的「拿货价」模型：
+
+    - 代理本人下单按自己的等级折扣（9.5 / 9 / 8.5 折）——他赚的是差价；
+    - 下级用户下单走原价，代理按等级 ``commission_rate`` 拿分成；
+    - 两条腿加起来才是代理的收益，混成「下级也打折 + 还要分成」会双重让利，毛利撑不住。
+
+    要改成「下级享折扣」只需在查不到自己等级时回落到 ``user.agent_id`` 的等级，
+    属于定价策略变更，不是 bug。
+    """
     if not user.agent_level_id:
         return 1.0
     level = await db_get_level(session, user.agent_level_id)
