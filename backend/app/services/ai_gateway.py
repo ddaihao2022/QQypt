@@ -159,8 +159,8 @@ async def load_model(session: AsyncSession, code: str | None) -> AIModel | None:
     ).scalar_one_or_none()
 
 
-def system_text(cfg: BotAIConfig) -> str:
-    """把「人设 + 简易知识」拼成系统提示词。
+def system_text(cfg: BotAIConfig, files_text: str = "") -> str:
+    """把「人设 + 手填知识 + 上传文件」拼成系统提示词。
 
     知识部分刻意写成「资料里没有就说不知道」，比单纯贴资料少很多编造。
     """
@@ -168,17 +168,64 @@ def system_text(cfg: BotAIConfig) -> str:
     prompt = (cfg.system_prompt or "").strip()
     if prompt:
         parts.append(prompt)
+
     knowledge = (cfg.knowledge or "").strip()
     if knowledge:
+        parts.append(f"### 补充说明\n{knowledge}")
+
+    if files_text.strip():
+        parts.append(f"### 知识库\n{files_text.strip()}")
+
+    if len(parts) > 1:
         parts.append(
-            "以下资料是你回答的依据，优先使用；资料里没有的内容直接说明不清楚，"
-            "不要编造具体数字、链接、时间。\n\n" + knowledge
+            "以上是你回答的依据，优先使用；资料里没有的内容直接说明不清楚，"
+            "不要编造具体数字、链接、时间。"
         )
-    if not parts:
+    elif not parts:
         parts.append(
             "你是一个乐于助人的聊天助手。回答简洁、准确、口语化，不要长篇大论。"
         )
     return "\n\n".join(parts)
+
+
+#: system prompt 的字符上限。再长模型也抓不住重点，而且贵
+MAX_SYSTEM_CHARS = 30_000
+
+
+async def build_system_text(session: AsyncSession, cfg: BotAIConfig) -> str:
+    """带上知识库文件的完整系统提示词。
+
+    文件正文单独存表（体量大），所以每次对话都要查一次；
+    查的是 ``(bot_id, created_at)`` 索引，开销可接受。
+    """
+    from app.models.ai_chat import AIKnowledgeFile
+
+    rows = (
+        await session.execute(
+            select(AIKnowledgeFile)
+            .where(AIKnowledgeFile.bot_id == cfg.bot_id)
+            .order_by(AIKnowledgeFile.id.asc())
+        )
+    ).scalars().all()
+
+    if rows:
+        chunks = []
+        for r in rows:
+            chunks.append(f"#### {r.filename}\n{(r.content or '').strip()}")
+        files_text = "\n\n".join(chunks)
+    else:
+        files_text = ""
+
+    text = system_text(cfg, files_text)
+    if len(text) > MAX_SYSTEM_CHARS:
+        logger.warning(
+            "机器人 %s 的知识库过长（%s 字），已截断到 %s",
+            cfg.bot_id,
+            len(text),
+            MAX_SYSTEM_CHARS,
+        )
+        text = text[:MAX_SYSTEM_CHARS] + "\n\n（资料过长，已截断）"
+    return text
 
 
 # ---------------------------------------------------------------- 风险控制
@@ -453,7 +500,7 @@ async def answer(
     history = _history_of(key, turns)
 
     messages: list[dict] = [
-        {"role": "system", "content": system_text(cfg)},
+        {"role": "system", "content": await build_system_text(session, cfg)},
         *history,
         {"role": "user", "content": content},
     ]
@@ -564,7 +611,7 @@ async def preview(
         return {"ok": False, "error": "平台上没有启用的模型", "answer": ""}
 
     messages = [
-        {"role": "system", "content": system_text(cfg)},
+        {"role": "system", "content": await build_system_text(session, cfg)},
         {"role": "user", "content": (text or "").strip()[: int(cfg.max_input_chars or 500)]},
     ]
     started = time.perf_counter()
@@ -753,7 +800,7 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
     key = _hkey(bot.id, msg.scene, msg.user_openid or msg.group_openid)
     turns = int(cfg.context_turns or 0)
     messages: list[dict] = [
-        {"role": "system", "content": system_text(cfg)},
+        {"role": "system", "content": await build_system_text(session, cfg)},
         *_history_of(key, turns),
         {"role": "user", "content": content},
     ]
@@ -912,7 +959,7 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
         return
 
     messages = [
-        {"role": "system", "content": system_text(cfg)},
+        {"role": "system", "content": await build_system_text(session, cfg)},
         {
             "role": "user",
             "content": (text or "").strip()[: int(cfg.max_input_chars or 500)],

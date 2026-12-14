@@ -9,15 +9,31 @@ import json
 import logging
 import time
 from datetime import datetime
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_current_user
 from app.db.base import get_db
-from app.models.ai_chat import AICreditPack, AIModel, AIUsageLog, BotAIConfig
+from app.models.ai_chat import (
+    AICreditPack,
+    AIKnowledgeFile,
+    AIModel,
+    AIUsageLog,
+    BotAIConfig,
+)
 from app.models.billing import Order, OrderKind, OrderStatus
 from app.models.bot import Bot
 from app.models.user import User
@@ -33,7 +49,7 @@ from app.schemas.ai_chat import (
     AITestOut,
     AIUsageLogOut,
 )
-from app.services import ai_credits, ai_gateway
+from app.services import ai_credits, ai_gateway, ai_personas, knowledge_extract
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -319,6 +335,113 @@ async def admin_ai_conversations(
             for r in rows
         ],
     }
+
+
+# ---------------------------------------------------------------- 人设与知识库
+
+
+@router.get("/ai/personas", summary="内置人设模板")
+async def get_personas(user: User = Depends(get_current_user)):
+    """常用角色设定。选中后填进输入框，用户还能继续改。"""
+    return ai_personas.list_personas()
+
+
+@router.get("/bots/{bot_id}/ai/knowledge", summary="知识库文件列表")
+async def list_knowledge(
+    bot_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """只回元信息，不回正文 —— 一份资料几十 KB，全部返回会把页面拖死。"""
+    bot = await _owned_bot(bot_id, user, db)
+    rows = (
+        await db.execute(
+            select(AIKnowledgeFile)
+            .where(AIKnowledgeFile.bot_id == bot.id)
+            .order_by(AIKnowledgeFile.id.desc())
+        )
+    ).scalars().all()
+    return {
+        "items": [
+            {
+                "id": r.id,
+                "filename": r.filename,
+                "ext": r.ext or "",
+                "size_bytes": int(r.size_bytes or 0),
+                "chars": int(r.chars or 0),
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ],
+        "total_chars": sum(int(r.chars or 0) for r in rows),
+    }
+
+
+@router.post("/bots/{bot_id}/ai/knowledge", summary="上传知识库文件")
+async def upload_knowledge(
+    bot_id: int,
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """支持 txt / md / csv / json / pdf / docx / xlsx，提取文字后存库。
+
+    不落原文件：知识库只需要文字，存二进制只会占空间还得额外清理。
+    """
+    bot = await _owned_bot(bot_id, user, db)
+
+    raw = await file.read()
+    # 浏览器偶尔会把路径塞进 filename，取最后一段
+    name = Path(file.filename or "未命名").name[:200]
+
+    try:
+        text = knowledge_extract.extract(name, raw)
+    except knowledge_extract.ExtractError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+    row = AIKnowledgeFile(
+        bot_id=bot.id,
+        filename=name,
+        ext=ext[:16],
+        size_bytes=len(raw),
+        chars=len(text),
+        content=text,
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+
+    logger.info(
+        "机器人 %s 上传知识库文件 %s（%s 字）", bot.id, name, len(text)
+    )
+    return {
+        "ok": True,
+        "id": row.id,
+        "filename": row.filename,
+        "size_bytes": row.size_bytes,
+        "chars": row.chars,
+    }
+
+
+@router.delete("/bots/{bot_id}/ai/knowledge/{file_id}", summary="删除知识库文件")
+async def delete_knowledge(
+    bot_id: int,
+    file_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    bot = await _owned_bot(bot_id, user, db)
+    row = await db.get(AIKnowledgeFile, file_id)
+    if row is None or row.bot_id != bot.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在"
+        )
+    await db.delete(row)
+    await db.commit()
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------- 额度账户

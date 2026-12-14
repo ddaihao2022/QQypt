@@ -56,20 +56,60 @@
           </a-form-item>
 
           <a-form-item label="角色设定">
+            <div class="persona-row">
+              <a-select
+                v-model:value="personaCode"
+                placeholder="选个人设模板，一键填充"
+                style="width: 280px"
+                allow-clear
+                @change="applyPersona"
+              >
+                <a-select-option v-for="p in personas" :key="p.code" :value="p.code">
+                  {{ p.icon }} {{ p.name }}
+                </a-select-option>
+              </a-select>
+              <span class="hint">{{ personaHint }}</span>
+            </div>
             <a-textarea
               v-model:value="form.system_prompt"
-              :rows="5"
+              :rows="6"
               placeholder="例：你是「XX平台」的客服助手，回答简洁，先给结论再给步骤；不确定的内容直接说不知道，不要编造。"
             />
           </a-form-item>
 
-          <a-form-item label="知识库（可选）">
+          <a-form-item label="知识库文件">
+            <a-upload
+              :custom-request="uploadFile"
+              :show-upload-list="false"
+              :accept="acceptTypes"
+              :disabled="uploading"
+            >
+              <a-button :loading="uploading">
+                <UploadOutlined />
+                上传文件
+              </a-button>
+            </a-upload>
+            <span class="hint">支持 {{ acceptLabel }}，单文件 ≤ 5MB</span>
+
+            <div v-if="kbFiles.length" class="kb-list">
+              <div v-for="f in kbFiles" :key="f.id" class="kb-item">
+                <FileTextOutlined class="kb-icon" />
+                <span class="kb-name">{{ f.filename }}</span>
+                <span class="kb-meta">{{ f.chars.toLocaleString() }} 字</span>
+                <a class="kb-del" @click="removeKb(f)">删除</a>
+              </div>
+              <div class="kb-total">共 {{ kbFiles.length }} 个文件 · {{ totalChars.toLocaleString() }} 字</div>
+            </div>
+            <div v-else-if="!kbLoading" class="kb-empty">还没有上传文件</div>
+          </a-form-item>
+
+          <a-form-item label="补充说明（可选）">
             <a-textarea
               v-model:value="form.knowledge"
-              :rows="6"
-              placeholder="把常见问答、功能说明直接贴进来，会拼进系统提示词。资料里没有的，模型会回答「不清楚」而不是瞎编。"
+              :rows="4"
+              placeholder="手写几条临时说明，会排在文件内容前面。比如「营业时间 9:00-18:00」"
             />
-            <span class="hint">适合几十条以内的内容；再多请用企业微信知识库那套。</span>
+            <span class="hint">文件里的内容是主体，这里只放零散补充</span>
           </a-form-item>
 
           <a-row :gutter="16">
@@ -236,6 +276,7 @@
 import { ref, reactive, computed, onMounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
+import { FileTextOutlined, UploadOutlined } from '@ant-design/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { detailText } from '@/api'
 import { useAuthStore } from '@/stores/auth'
@@ -256,6 +297,22 @@ const creditBalance = ref(0)
 const testInput = ref('')
 const testResult = ref(null)
 const testCard = ref(null)
+
+// 人设模板
+const personas = ref([])
+const personaCode = ref(undefined)
+const personaHint = computed(() => {
+  const p = personas.value.find((x) => x.code === personaCode.value)
+  return p ? p.desc : '模板只是起点，选中后可以随便改'
+})
+
+// 知识库文件
+const kbFiles = ref([])
+const kbLoading = ref(false)
+const uploading = ref(false)
+const totalChars = ref(0)
+const acceptTypes = '.txt,.md,.markdown,.csv,.json,.yml,.yaml,.pdf,.docx,.xlsx'
+const acceptLabel = 'txt / md / csv / json / pdf / docx / xlsx'
 
 const form = reactive({
   enabled: false,
@@ -286,15 +343,63 @@ const sceneList = computed({
 async function load() {
   loading.value = true
   try {
-    const [cfgResp, modelResp] = await Promise.all([
+    const [cfgResp, modelResp, personaResp] = await Promise.all([
       aiChatApi.getConfig(botId),
       aiChatApi.models(),
+      aiChatApi.personas(),
     ])
     Object.assign(form, cfgResp.data)
     creditBalance.value = cfgResp.data.credit_balance || 0
     models.value = modelResp.data || []
+    personas.value = personaResp.data || []
   } finally {
     loading.value = false
+  }
+  // 知识库单独拉，失败了不该挡住整个页面
+  loadKnowledge()
+}
+
+async function loadKnowledge() {
+  kbLoading.value = true
+  try {
+    const { data } = await aiChatApi.listKnowledge(botId)
+    kbFiles.value = data.items || []
+    totalChars.value = data.total_chars || 0
+  } catch (e) {
+    kbFiles.value = []
+  } finally {
+    kbLoading.value = false
+  }
+}
+
+function applyPersona(code) {
+  const p = personas.value.find((x) => x.code === code)
+  if (!p) return
+  form.system_prompt = p.prompt
+  message.success(`已填入「${p.name}」模板，可以继续改`)
+}
+
+async function uploadFile({ file }) {
+  uploading.value = true
+  try {
+    const { data } = await aiChatApi.uploadKnowledge(botId, file)
+    message.success(`已添加「${data.filename}」（${data.chars.toLocaleString()} 字）`)
+    await loadKnowledge()
+  } catch (error) {
+    const text = detailText(error?.response?.data?.detail)
+    message.error(text || '上传失败')
+  } finally {
+    uploading.value = false
+  }
+}
+
+async function removeKb(f) {
+  try {
+    await aiChatApi.deleteKnowledge(botId, f.id)
+    message.success('已删除')
+    await loadKnowledge()
+  } catch (e) {
+    message.error('删除失败')
   }
 }
 
@@ -495,6 +600,60 @@ onMounted(load)
   word-break: break-word;
   font-size: 12px;
   line-height: 1.6;
+  color: var(--brand-text-secondary);
+}
+.persona-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.kb-list {
+  margin-top: 10px;
+  border: 1px solid #edf1f7;
+  border-radius: 10px;
+  overflow: hidden;
+}
+.kb-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #f2f5f9;
+  font-size: 13px;
+}
+.kb-item:last-of-type {
+  border-bottom: none;
+}
+.kb-icon {
+  color: var(--brand-text-secondary);
+  flex-shrink: 0;
+}
+.kb-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-meta {
+  font-size: 12px;
+  color: var(--brand-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.kb-del {
+  font-size: 12px;
+  color: #ef4444;
+}
+.kb-total {
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--brand-text-secondary);
+  background: #fafbfd;
+}
+.kb-empty {
+  margin-top: 8px;
+  font-size: 12px;
   color: var(--brand-text-secondary);
 }
 </style>

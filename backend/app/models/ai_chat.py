@@ -183,6 +183,29 @@ class AIUsageLog(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class AIKnowledgeFile(Base):
+    """机器人上传的知识库文件。
+
+    正文单独存表而不是塞进 ``bot_ai_configs.knowledge``：
+    配置那一行每次对话都要读，把几十 KB 的正文挂在上面会拖慢所有查询。
+    """
+
+    __tablename__ = "ai_knowledge_files"
+    __table_args__ = (Index("ix_ai_kb_bot", "bot_id", "created_at"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    bot_id = Column(
+        Integer, ForeignKey("bots.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    filename = Column(String(200), nullable=False)
+    ext = Column(String(16), nullable=True)
+    size_bytes = Column(Integer, default=0, nullable=False)
+    #: 提取出的正文字符数，前端用来提示「这份文件占了多少上下文」
+    chars = Column(Integer, default=0, nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class BotAIConfig(Base):
     """机器人级的 AI 对话配置。
 

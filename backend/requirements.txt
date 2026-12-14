@@ -40,3 +40,8 @@ qrcode[pil]>=7.4.2
 
 # 工具
 python-dateutil>=2.8.2
+
+# AI 知识库文件解析（都是纯 Python，无编译依赖，装得快）
+pypdf>=7.0.0
+python-docx>=1.1.0
+openpyxl>=3.1.0

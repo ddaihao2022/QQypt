@@ -14,6 +14,25 @@ export const aiChatApi = {
     return api.post(`/v1/bots/${botId}/ai/test`, { text })
   },
 
+  // ===== 人设与知识库 =====
+  personas() {
+    return api.get('/v1/ai/personas')
+  },
+  listKnowledge(botId) {
+    return api.get(`/v1/bots/${botId}/ai/knowledge`)
+  },
+  uploadKnowledge(botId, file) {
+    const form = new FormData()
+    form.append('file', file)
+    return api.post(`/v1/bots/${botId}/ai/knowledge`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 60000,
+    })
+  },
+  deleteKnowledge(botId, fileId) {
+    return api.delete(`/v1/bots/${botId}/ai/knowledge/${fileId}`)
+  },
+
   // ===== 账号额度 =====
   account() {
     return api.get('/v1/ai/account')
