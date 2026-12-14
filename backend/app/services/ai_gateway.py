@@ -176,12 +176,18 @@ async def load_config(session: AsyncSession, bot_id: int) -> BotAIConfig | None:
 
 
 async def load_model(session: AsyncSession, code: str | None) -> AIModel | None:
-    """按 code 取模型；没指定或该模型下架了，就用第一个启用的。"""
+    """按 code 取**对话**模型；没指定或该模型下架了，就用第一个启用的。
+
+    ``kind == "embedding"`` 的模型只用来算向量，绝不能当对话模型选中 ——
+    否则会拿 bge-m3 去调 /chat/completions，直接 400。
+    """
     if code:
         row = (
             await session.execute(
                 select(AIModel).where(
-                    AIModel.code == code, AIModel.enabled.is_(True)
+                    AIModel.code == code,
+                    AIModel.enabled.is_(True),
+                    AIModel.kind != "embedding",
                 )
             )
         ).scalar_one_or_none()
@@ -190,7 +196,19 @@ async def load_model(session: AsyncSession, code: str | None) -> AIModel | None:
     return (
         await session.execute(
             select(AIModel)
-            .where(AIModel.enabled.is_(True))
+            .where(AIModel.enabled.is_(True), AIModel.kind != "embedding")
+            .order_by(AIModel.sort_order.asc(), AIModel.id.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def load_embedding_model(session: AsyncSession) -> AIModel | None:
+    """取出用于向量化的模型；没配就返回 None（检索退回关键词）。"""
+    return (
+        await session.execute(
+            select(AIModel)
+            .where(AIModel.enabled.is_(True), AIModel.kind == "embedding")
             .order_by(AIModel.sort_order.asc(), AIModel.id.asc())
             .limit(1)
         )

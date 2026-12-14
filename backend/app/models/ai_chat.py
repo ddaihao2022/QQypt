@@ -64,6 +64,8 @@ class AIModel(Base):
     timeout_seconds = Column(Integer, default=25, nullable=False)
 
     enabled = Column(Boolean, default=True, nullable=False)
+    #: 模型用途：chat=对话；embedding=向量化（只有它才用来算分块向量）
+    kind = Column(String(16), default="chat", nullable=False)
     sort_order = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -234,6 +236,14 @@ class AIKnowledgeChunk(Base):
     chars = Column(Integer, default=0, nullable=False)
     #: 空格分隔的检索词（中文 2-gram + 英文单词），检索时直接 split
     tokens = Column(Text, nullable=True)
+    #: AI 生成的检索标签（同义词、口语化说法），建索引后合并进 tokens
+    ai_index = Column(Text, nullable=True)
+    #: 向量（JSON 数组）。配了 embedding 模型时才有，用于语义检索
+    embedding = Column(Text, nullable=True)
+    #: 向量维度，换模型后维度变了对不上，靠它判断要不要重算
+    embedding_dim = Column(Integer, nullable=True)
+    #: 建索引的时间，前端用来显示「已建/未建」
+    indexed_at = Column(DateTime, nullable=True)
 
 
 class BotAIConfig(Base):

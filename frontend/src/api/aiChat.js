@@ -42,6 +42,20 @@ export const aiChatApi = {
     return api.delete(`/v1/bots/${botId}/ai/knowledge/${fileId}`)
   },
 
+  // ===== AI 索引（用 LLM 给分块补同义词）=====
+  indexStatus(botId) {
+    return api.get(`/v1/bots/${botId}/ai/knowledge/index/status`)
+  },
+  buildIndex(botId, limit = 6) {
+    return api.post(`/v1/bots/${botId}/ai/knowledge/index`, null, {
+      params: { limit },
+      timeout: 120000,
+    })
+  },
+  resetIndex(botId) {
+    return api.post(`/v1/bots/${botId}/ai/knowledge/index/reset`)
+  },
+
   // ===== 账号额度 =====
   account() {
     return api.get('/v1/ai/account')

@@ -98,6 +98,33 @@
           </span>
         </template>
 
+        <div v-if="indexStats.total" class="index-bar">
+          <template v-if="indexing">
+            <a-progress
+              :percent="indexPercent"
+              size="small"
+              :show-info="false"
+              style="flex: 1; margin: 0"
+            />
+            <span class="hint">
+              正在建索引 {{ indexProgress.done }} / {{ indexProgress.total }}
+            </span>
+          </template>
+          <template v-else>
+            <span
+              :class="[
+                'index-state',
+                indexStats.indexed >= indexStats.total ? 'done' : 'partial',
+              ]"
+            >
+              <ThunderboltOutlined />
+              AI 索引 {{ indexStats.indexed }} / {{ indexStats.total }} 块
+            </span>
+            <a v-if="indexStats.indexed < indexStats.total" @click="runIndex">继续建</a>
+            <a v-else @click="rebuildIndex">重建</a>
+          </template>
+        </div>
+
         <a-table
           :columns="columns"
           :data-source="files"
@@ -165,14 +192,15 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, h } from 'vue'
 import { useRouter } from 'vue-router'
-import { message } from 'ant-design-vue'
+import { message, Modal } from 'ant-design-vue'
 import {
   FileAddOutlined,
   FileTextOutlined,
   FolderOpenOutlined,
   InboxOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { detailText } from '@/api'
@@ -212,6 +240,11 @@ const justFinished = ref(false)
 const progress = ref({ done: 0, total: 0 })
 const failed = ref([])
 
+// AI 索引
+const indexStats = ref({ total: 0, indexed: 0 })
+const indexing = ref(false)
+const indexProgress = ref({ done: 0, total: 0 })
+
 const columns = [
   { title: '文件名', key: 'filename', width: 320 },
   { title: '大小', key: 'size', width: 100 },
@@ -223,6 +256,11 @@ const columns = [
 const percent = computed(() => {
   if (!progress.value.total) return 0
   return Math.round((progress.value.done / progress.value.total) * 100)
+})
+
+const indexPercent = computed(() => {
+  if (!indexProgress.value.total) return 0
+  return Math.round((indexProgress.value.done / indexProgress.value.total) * 100)
 })
 
 const fmtSize = (n) => {
@@ -269,6 +307,82 @@ async function loadList() {
     listLoading.value = false
   }
   loadToggle()
+  loadIndexStatus()
+}
+
+async function loadIndexStatus() {
+  if (!botId.value) return
+  try {
+    const { data } = await aiChatApi.indexStatus(botId.value)
+    indexStats.value = data || { total: 0, indexed: 0 }
+  } catch (e) {
+    indexStats.value = { total: 0, indexed: 0 }
+  }
+}
+
+/** 上传完成后主动问一句：要不要建索引 */
+function askIndex() {
+  const unindexed = indexStats.value.total - indexStats.value.indexed
+  if (unindexed <= 0) return
+
+  Modal.confirm({
+    title: '要不要用 AI 建一份检索索引？',
+    width: 520,
+    okText: '建索引',
+    cancelText: '先不用',
+    content: h('div', { style: 'line-height:1.85;font-size:13px' }, [
+      h(
+        'p',
+        { style: 'margin:0 0 10px' },
+        '关键词检索的弱点是「词对不上」：你问「定价」，文档里写的是「多少钱」「价格」，一个字对不上就查不到。'
+      ),
+      h(
+        'p',
+        { style: 'margin:0 0 10px;color:#146bff;font-weight:600' },
+        `AI 会给每段补充同义词和口语说法，命中率明显提升。`
+      ),
+      h(
+        'p',
+        { style: 'margin:0;color:#5b6472' },
+        `本次有 ${unindexed} 个分块待处理，大约 1–2 分钟，会消耗少量额度。之后新增文件再建一次即可。`
+      ),
+    ]),
+    onOk: () => runIndex(),
+  })
+}
+
+async function runIndex() {
+  indexing.value = true
+  indexProgress.value = { done: indexStats.value.indexed, total: indexStats.value.total }
+  try {
+    for (;;) {
+      const { data } = await aiChatApi.buildIndex(botId.value, 6)
+      indexProgress.value.done += data.done || 0
+      if (!data.remaining) break
+    }
+    await loadIndexStatus()
+    message.success('索引建好了，之后提问会更容易命中')
+  } catch (error) {
+    const text = detailText(error?.response?.data?.detail)
+    message.error(text || '建索引失败，可以稍后重试')
+  } finally {
+    indexing.value = false
+    await loadIndexStatus()
+  }
+}
+
+async function rebuildIndex() {
+  Modal.confirm({
+    title: '重新建索引？',
+    content: '会清空现有索引再跑一遍，耗时和消耗同上。',
+    okText: '重新建',
+    cancelText: '取消',
+    onOk: async () => {
+      await aiChatApi.resetIndex(botId.value)
+      await loadIndexStatus()
+      await runIndex()
+    },
+  })
 }
 
 /** 顺手读一下开关状态：传了资料却没开，是最常见的「为什么 AI 没用上」 */
@@ -353,6 +467,8 @@ async function uploadFiles(fileList) {
     message.success(
       `已上传 ${okCount} 个文件` + (failed.value.length ? `，${failed.value.length} 个失败` : '')
     )
+    // 传完立刻问一句要不要建索引：这时候用户正关心「怎么让 AI 用好这些资料」
+    askIndex()
   } else {
     message.error('一个都没成功，看看下面的失败原因')
   }
@@ -482,6 +598,29 @@ onMounted(loadBots)
 }
 .tip {
   margin-top: 14px;
+}
+.index-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: #f5f9ff;
+  border: 1px solid #dceaff;
+  font-size: 13px;
+}
+.index-state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+.index-state.done {
+  color: #10b981;
+}
+.index-state.partial {
+  color: #f59e0b;
 }
 .empty-bot {
   margin-top: 60px;

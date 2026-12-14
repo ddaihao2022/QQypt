@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 
@@ -57,6 +58,8 @@ QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "失败": ("报错", "错误", "异常"),
     "多少钱一个月": ("价格", "套餐", "月付"),
 }
+
+logger = logging.getLogger(__name__)
 
 _SENT_SPLIT = re.compile(r"(?<=[。！？!?\n])")
 _EN_WORD = re.compile(r"[a-z0-9]{2,}")
@@ -203,7 +206,24 @@ async def retrieve(
         return ""
 
     candidates = [(int(r[0]), r[1] or "", int(r[2] or 0)) for r in rows]
-    ids = rank(query, candidates, top_k)
+    ids: list[int] = []
+
+    # 优先语义检索：只要配了 embedding 模型且分块算过向量，
+    # 就能处理「问定价、文档写多少钱」这类词不匹配的情况。
+    try:
+        from app.services import ai_gateway, knowledge_embedding
+
+        emb_model = await ai_gateway.load_embedding_model(session)
+        if emb_model is not None:
+            ids = await knowledge_embedding.search(
+                session, bot_id, query, emb_model, top_k
+            )
+    except Exception as exc:  # noqa: BLE001 - 向量检索坏了不能挡住关键词
+        logger.warning("向量检索失败，退回关键词：%s", exc)
+
+    if not ids:
+        ids = rank(query, candidates, top_k)
+
     if not ids:
         return ""
 

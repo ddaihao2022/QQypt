@@ -50,7 +50,14 @@ from app.schemas.ai_chat import (
     AITestOut,
     AIUsageLogOut,
 )
-from app.services import ai_credits, ai_gateway, ai_personas, knowledge_extract
+from app.services import (
+    ai_credits,
+    ai_gateway,
+    ai_personas,
+    knowledge_embedding,
+    knowledge_extract,
+    knowledge_index,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -509,6 +516,66 @@ async def upload_knowledge_batch(
         "fail_count": len(results) - ok_count,
         "results": results,
     }
+
+
+@router.get("/bots/{bot_id}/ai/knowledge/index/status", summary="AI 索引状态")
+async def knowledge_index_status(
+    bot_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    bot = await _owned_bot(bot_id, user, db)
+    return await knowledge_index.index_stats(db, bot.id)
+
+
+@router.post("/bots/{bot_id}/ai/knowledge/index", summary="建 AI 索引（一批）")
+async def build_knowledge_index(
+    bot_id: int,
+    limit: int = Query(6, ge=1, le=20, description="本次处理几块"),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """给分块建检索索引。按平台配置自动选方式：
+
+    - 配了 embedding 模型 → 算**向量**（语义检索，词不匹配也能命中）
+    - 没配 → 让 LLM 打**同义词标签**（便宜，但只解决词表问题）
+
+    为什么分批：一块一次调用要 1~2 秒，几十块一次跑完必然超时。
+    """
+    bot = await _owned_bot(bot_id, user, db)
+
+    # 有向量模型就走向量，这是更彻底的方案
+    emb_model = await ai_gateway.load_embedding_model(db)
+    if emb_model is not None:
+        result = await knowledge_embedding.build_vectors(
+            db, bot.id, emb_model, max(limit, 8)
+        )
+        result["mode"] = "vector"
+        result["ok"] = True
+        return result
+
+    model = await ai_gateway.load_model(db, None)
+    if model is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="平台上没有可用的模型，无法建索引",
+        )
+
+    result = await knowledge_index.build_batch(db, bot.id, model, limit)
+    result["mode"] = "keywords"
+    result["ok"] = True
+    return result
+
+
+@router.post("/bots/{bot_id}/ai/knowledge/index/reset", summary="重置 AI 索引")
+async def reset_knowledge_index(
+    bot_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    bot = await _owned_bot(bot_id, user, db)
+    n = await knowledge_index.reset_index(db, bot.id)
+    return {"ok": True, "reset": n}
 
 
 @router.delete("/bots/{bot_id}/ai/knowledge/{file_id}", summary="删除知识库文件")
