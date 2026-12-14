@@ -210,7 +210,7 @@ async def build_system_text(
     if getattr(cfg, "knowledge_enabled", False):
         total = await knowledge_rag.total_chars(session, cfg.bot_id)
 
-        if total <= knowledge_rag.FULL_INJECT_LIMIT:
+        async def _full() -> str:
             from app.models.ai_chat import AIKnowledgeFile
 
             rows = (
@@ -220,18 +220,34 @@ async def build_system_text(
                     .order_by(AIKnowledgeFile.id.asc())
                 )
             ).scalars().all()
-            if rows:
-                files_text = "\n\n".join(
-                    f"#### {r.filename}\n{(r.content or '').strip()}" for r in rows
-                )
+            if not rows:
+                return ""
+            return "\n\n".join(
+                f"#### {r.filename}\n{(r.content or '').strip()}" for r in rows
+            )
+
+        if total <= knowledge_rag.FULL_INJECT_LIMIT:
+            files_text = await _full()
         else:
             files_text = await knowledge_rag.retrieve(session, cfg.bot_id, query)
+
             if not files_text:
-                logger.info(
-                    "机器人 %s 知识库 %s 字，本次提问没检索到相关内容",
-                    cfg.bot_id,
-                    total,
-                )
+                # 检索零命中。最常见的原因是「词不匹配」：用户问「定价」，
+                # 文档写的是「多少钱/价格/套餐」。这时候直接答「没查到」，
+                # 用户会认为知识库白传了 —— 所以只要总量还在可控范围就退回全量。
+                if total <= knowledge_rag.FALLBACK_FULL_LIMIT:
+                    files_text = await _full()
+                    logger.info(
+                        "机器人 %s 检索未命中，退回全量拼接（%s 字）",
+                        cfg.bot_id,
+                        total,
+                    )
+                else:
+                    logger.info(
+                        "机器人 %s 知识库 %s 字，本次提问没检索到相关内容",
+                        cfg.bot_id,
+                        total,
+                    )
 
     text = system_text(cfg, files_text)
     if len(text) > MAX_SYSTEM_CHARS:

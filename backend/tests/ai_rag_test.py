@@ -168,7 +168,14 @@ async def main() -> None:
             )
 
             text_none = await build_system_text(db, cfg, "今天天气怎么样")
-            check("问不相关的话题不硬凑资料", "退款政策" not in text_none or len(text_none) < 2000)
+            # 这是刻意的设计：检索零命中时，只要量还可控就退回全量。
+            # 宁可多花 token，也不要让用户看到「文档里没查到」——
+            # 词不匹配（问「定价」/ 文档写「多少钱」）和真无关，代码分不出来。
+            check(
+                "检索失败时退回全量（保证能答，不是答不知道）",
+                "退款政策" in text_none or "物流" in text_none,
+                text_none[:80],
+            )
 
         finally:
             await db.execute(delete(AIKnowledgeChunk).where(AIKnowledgeChunk.bot_id == bot.id))

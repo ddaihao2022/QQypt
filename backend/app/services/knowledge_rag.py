@@ -34,6 +34,30 @@ FULL_INJECT_LIMIT = 8_000
 #: 不设门槛的话问「今天天气怎么样」也会捞出一堆无关资料塞进 prompt。
 MIN_RAW_SCORE = 1.6
 
+#: 检索一条都没命中时，如果总量没超过这个数，退回全量拼接。
+#: 关键词检索的硬伤是「词不匹配」——用户问「定价」，文档写的是「多少钱」「价格」
+#: 「套餐档位」，一个字对不上就零命中，用户看到的是「文档里没查到」。
+#: 与其让他怀疑知识库白传了，不如多花点 token 把全文带上去。
+FALLBACK_FULL_LIMIT = 30_000
+
+#: 查询扩展：中文同义词。只收高确定性的近义关系，宁缺毋滥。
+QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "定价": ("价格", "费用", "套餐", "多少钱", "档位", "收费"),
+    "多少钱": ("价格", "定价", "费用", "收费", "套餐"),
+    "价格": ("定价", "费用", "多少钱", "套餐", "收费"),
+    "费用": ("价格", "定价", "收费", "多少钱"),
+    "收费": ("价格", "费用", "定价"),
+    "退款": ("退货", "售后", "退费"),
+    "退货": ("退款", "售后"),
+    "额度": ("配额", "用量", "limit"),
+    "配额": ("额度", "用量"),
+    "绑定": ("接入", "连接", "配置"),
+    "接入": ("绑定", "连接", "配置"),
+    "报错": ("错误", "失败", "异常"),
+    "失败": ("报错", "错误", "异常"),
+    "多少钱一个月": ("价格", "套餐", "月付"),
+}
+
 _SENT_SPLIT = re.compile(r"(?<=[。！？!?\n])")
 _EN_WORD = re.compile(r"[a-z0-9]{2,}")
 _CN_ONLY = re.compile(r"[^\u4e00-\u9fff]")
@@ -106,6 +130,20 @@ def tokens_to_str(text: str) -> str:
     return " ".join(tokenize(text))
 
 
+def expand_query(query: str) -> set[str]:
+    """在原始 2-gram 之外补上同义词的 token。
+
+    用户和文档用词往往对不上（问「定价」、文档写「价格/套餐」），
+    只做字面匹配会零命中，然后模型老实回答「没查到」——体验极差。
+    """
+    tokens = set(tokenize(query))
+    for key, alts in QUERY_SYNONYMS.items():
+        if key in query:
+            for alt in alts:
+                tokens.update(tokenize(alt))
+    return tokens
+
+
 def rank(query: str, chunks: list[tuple[int, str, int]], top_k: int = TOP_K) -> list[int]:
     """按相关度排序，返回命中的 chunk id。
 
@@ -113,7 +151,7 @@ def rank(query: str, chunks: list[tuple[int, str, int]], top_k: int = TOP_K) -> 
     打分是 TF-IDF 的简化版：命中词各自的 IDF 之和，再按块长做归一化
     —— 不归一化的话长块天然占优，检索结果会全是那种「什么都有但什么都不准」的大段。
     """
-    q_tokens = set(tokenize(query))
+    q_tokens = expand_query(query)
     if not q_tokens or not chunks:
         return []
 
