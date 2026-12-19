@@ -487,3 +487,48 @@ class AIHandoffConfig(Base):
     )
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AIKnowledgeGap(Base):
+    """知识盲区雷达：AI 回答「知识库没覆盖到」或「转人工」时记录的问题。
+
+    只记录**该机器人确实发生**的两类信号，用来回答「知识库到底漏了哪些问题」：
+    - ``source_reason=miss``：知识库已启用、检索零命中且没有退回全量（大库未命中）；
+    - ``source_reason=handoff_keyword`` / ``handoff_ai``：真正触发人工接管的请求。
+
+    不记录没开知识库、没开 AI、寒暄、纯额度不足等场景 —— 那些不是知识盲区，
+    把它们混进来只会稀释「该补什么资料」的判断。
+    """
+
+    __tablename__ = "ai_knowledge_gaps"
+    __table_args__ = (
+        CheckConstraint(
+            "source_reason IN ('miss', 'handoff_keyword', 'handoff_ai')",
+            name="ck_ai_knowledge_gap_source",
+        ),
+        CheckConstraint(
+            "status IN ('open', 'resolved', 'ignored')",
+            name="ck_ai_knowledge_gap_status",
+        ),
+        Index("ix_ai_knowledge_gap_bot_created", "bot_id", "created_at"),
+        Index("ix_ai_knowledge_gap_user_created", "user_id", "created_at"),
+        Index("ix_ai_knowledge_gap_status_created", "status", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=False)
+    bot_id = Column(
+        Integer, ForeignKey("bots.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    #: 用户原问题（截断到 2000 字，够回看原文）
+    question = Column(Text, nullable=False)
+    #: 触发来源：miss=知识库未命中；handoff_keyword=显式关键词转人工；handoff_ai=AI 判断转人工
+    source_reason = Column(String(24), nullable=False)
+    #: 触发时的知识库策略（off/full/retrieval/fallback_full/miss），盲区多为 miss
+    kb_mode = Column(String(16), default="off", nullable=False)
+    #: open（待处理）/ resolved（已补资料或已确认）/ ignored（误报，无需处理）
+    status = Column(String(16), default="open", nullable=False)
+    #: 处理备注：补了哪份资料、怎么确认的，给后面复盘留痕
+    note = Column(String(500), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
