@@ -245,7 +245,7 @@ def system_text(cfg: BotAIConfig, files_text: str = "") -> str:
             "你是一个乐于助人的聊天助手。回答简洁、准确、口语化，不要长篇大论。"
         )
 
-    if files_text.strip():
+    if files_text.strip() and _citation_output_enabled(cfg):
         # 只约束有资料来源的问答：让模型把「哪句话依据哪份资料」写在句末，
         # 由后处理解析出结构化引用；模型不写时也不会丢来源，见 attach_citations。
         parts.append(
@@ -345,11 +345,27 @@ async def build_system_prompt(
     return text, context
 
 
-def _attach_answer_sources(text: str, context):
-    """给最终答案加来源脚注；context 没有来源时原样返回。"""
-    if not context or not getattr(context, "sources", None) or not text:
-        return text, []
+def _citation_output_enabled(cfg) -> bool:
+    """机器人级「输出参考资料」开关；缺省/空值按开启处理，兼容老配置。"""
+    value = getattr(cfg, "citation_enabled", True)
+    return True if value is None else bool(value)
+
+
+def _attach_answer_sources(text: str, context, *, enabled: bool = True):
+    """按开关处理最终答案的来源标注。
+
+    enabled=False：只剥离模型可能写出的 [S#] 编号并返回空引用，不追加脚注；
+    知识库检索照常进行，只是不把来源展示给用户。
+    enabled=True：给答案加来源脚注，context 没有来源时原样返回。
+    """
     from app.services import knowledge_rag
+
+    if not text:
+        return text, []
+    if not enabled:
+        return knowledge_rag.strip_source_markers(text), []
+    if not context or not getattr(context, "sources", None):
+        return text, []
 
     return knowledge_rag.attach_citations(text, context.sources)
 
@@ -685,6 +701,8 @@ async def answer(
     filters = await load_filters(session, bot.id)
     cleaned, risk_level, risk_reason = scan(result, filters)
     citations: list[dict] = []
+    citation_on = _citation_output_enabled(cfg)
+    remember_text = cleaned
     if risk_level == "blocked":
         # 拦截照样计费：模型已经把 token 烧完了，成本客观存在
         final_text = (cfg.blocked_text or BLOCKED_FALLBACK).strip()
@@ -692,7 +710,14 @@ async def answer(
         base_text = cleaned + WARN_TAIL if risk_level == "warn" else cleaned
         # 来源脚注加在敏感词处理之后：模型只负责 [S1] 内联标记，
         # 文件和段落由服务端根据真实上下文生成，不会出现模型编造的文件名。
-        final_text, citations = _attach_answer_sources(base_text, knowledge)
+        final_text, citations = _attach_answer_sources(
+            base_text, knowledge, enabled=citation_on
+        )
+        if not citation_on:
+            # 关闭输出时，历史上下文也别留下 [S#] 标记喂给下一轮
+            from app.services import knowledge_rag
+
+            remember_text = knowledge_rag.strip_source_markers(cleaned)
 
     ai_credits.log_usage(
         session,
@@ -723,7 +748,7 @@ async def answer(
         )
 
     # 上下文记清理后的正文：提示尾巴和替换标记别喂回模型
-    _remember(key, content, cleaned, turns)
+    _remember(key, content, remember_text, turns)
 
     # 群里第一次说话时带一句招呼，后面的连续对话不再重复
     greeting = (cfg.greeting or "").strip()
@@ -769,7 +794,9 @@ async def preview(
     answer_text = result if ok else ""
     citations: list[dict] = []
     if ok:
-        answer_text, citations = _attach_answer_sources(answer_text, knowledge)
+        answer_text, citations = _attach_answer_sources(
+            answer_text, knowledge, enabled=_citation_output_enabled(cfg)
+        )
     return {
         "ok": ok,
         "answer": answer_text,
@@ -1052,14 +1079,22 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
     # 收尾统一处理替换类词：中途只判 block，替换放最后一片（replace 模式会覆盖前面的原样）
     scanned, risk_level, risk_reason = scan(raw_text, filters)
     citations: list[dict] = []
+    citation_on = _citation_output_enabled(cfg)
     if risk_level == "blocked":
         final_text = (cfg.blocked_text or BLOCKED_FALLBACK).strip()
         remember_text = ""
     else:
         # 替换过的内容照样发，但末尾说明一句（不然用户以为模型自己抽风）
         base_text = scanned + WARN_TAIL if risk_level == "warn" else scanned
-        final_text, citations = _attach_answer_sources(base_text, knowledge)
-        remember_text = scanned
+        final_text, citations = _attach_answer_sources(
+            base_text, knowledge, enabled=citation_on
+        )
+        if citation_on:
+            remember_text = scanned
+        else:
+            from app.services import knowledge_rag
+
+            remember_text = knowledge_rag.strip_source_markers(scanned)
 
     latency = int((time.perf_counter() - started) * 1000)
     weight = int(model.output_weight or 3)
@@ -1133,9 +1168,11 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
         else:  # done
             tokens_in, tokens_out, raw_text = data
             final_text, citations = _attach_answer_sources(
-                str(raw_text).strip(), knowledge
+                str(raw_text).strip(),
+                knowledge,
+                enabled=_citation_output_enabled(cfg),
             )
-            # 先推 meta（结构化来源快照），再推 done（最终全文，含来源脚注）。
+            # 先推 meta（结构化来源快照），再推 done（最终全文；开启引用时含来源脚注）。
             # 旧消费端只识别 delta/done/error 时会忽略 meta，不影响兼容。
             yield (
                 "meta",

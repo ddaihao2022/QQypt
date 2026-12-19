@@ -161,6 +161,21 @@ def _source_ref(source: Source) -> str:
     return f"[{source.source_id}] {source.filename}（{loc}{extra}）"
 
 
+def strip_source_markers(text: str) -> str:
+    """去掉模型输出里的来源编号（如 [S1]），用于关闭「输出参考资料」时。
+
+    只负责清理可见标注，不生成脚注。顺手收掉标注前多余空格和中文标点前的空格，
+    避免出现「回答 。」这种痕迹；原始正文内容不改写。
+    """
+    if not text:
+        return text
+    cleaned = _SOURCE_MARK.sub("", text)
+    cleaned = re.sub(r"[ \t]+(?=[，。！？；：、,.!?;:])", "", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = "\n".join(line.rstrip() for line in cleaned.split("\n"))
+    return cleaned.strip()
+
+
 def attach_citations(
     answer: str, sources: Sequence[Source], *, max_fallback: int = MAX_FALLBACK_REFS
 ) -> tuple[str, list[dict]]:

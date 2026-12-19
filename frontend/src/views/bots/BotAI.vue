@@ -108,6 +108,28 @@
               未启用时知识库内容<b>不会</b>发给模型，不产生额外消耗。开启前请确认下方提醒。
             </div>
 
+            <div class="cite-row">
+              <div class="cite-switch">
+                <a-switch v-model:checked="form.citation_enabled" size="small" />
+                <span :class="['cite-label', { off: !form.citation_enabled }]">
+                  回答输出参考资料
+                </span>
+                <span :class="['cite-state', form.citation_enabled ? 'on' : 'off']">
+                  {{ form.citation_enabled ? '开启' : '关闭' }}
+                </span>
+              </div>
+              <div class="cite-hint">
+                <template v-if="form.citation_enabled">
+                  答案会保留 <code>[S1]</code> 这类来源编号，并在末尾附「参考资料：文件名（第 N 段）」；
+                  模型漏标时由服务端补列本次提供的资料。
+                </template>
+                <template v-else>
+                  答案不显示来源编号和「参考资料」脚注；知识库检索与回答照常，只是不把来源展示给用户。
+                </template>
+                <span class="cite-save-hint">修改后点「保存配置」生效。</span>
+              </div>
+            </div>
+
             <a-upload
               :custom-request="uploadFile"
               :show-upload-list="false"
@@ -565,6 +587,7 @@ const form = reactive({
   scenes: 'group,c2c',
   stream_mode: 'auto',
   knowledge_enabled: false,
+  citation_enabled: true,
   context_turns: 6,
   max_tokens: 800,
   temperature: 0.7,
@@ -589,6 +612,8 @@ async function load() {
       aiChatApi.personas(),
     ])
     Object.assign(form, cfgResp.data)
+    // 旧后端/旧配置没有该字段时按开启处理，保持原有引用行为
+    form.citation_enabled = cfgResp.data?.citation_enabled !== false
     creditBalance.value = cfgResp.data.credit_balance || 0
     models.value = modelResp.data || []
     personas.value = personaResp.data || []
@@ -698,6 +723,7 @@ async function save() {
       error_text: form.error_text,
       blocked_text: form.blocked_text,
       knowledge_enabled: form.knowledge_enabled,
+      citation_enabled: form.citation_enabled !== false,
       scenes: form.scenes || 'group,c2c',
       stream_mode: form.stream_mode || 'auto',
       context_turns: form.context_turns,
@@ -1102,6 +1128,54 @@ onMounted(load)
   border: 1px solid #ffe4b3;
   font-size: 12.5px;
   line-height: 1.7;
+  color: #8a6d3b;
+}
+.cite-row {
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f7faff;
+  border: 1px solid #e1ecff;
+}
+.cite-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cite-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--brand-text);
+}
+.cite-label.off {
+  color: var(--brand-text-secondary);
+}
+.cite-state {
+  font-size: 12px;
+  font-weight: 600;
+}
+.cite-state.on {
+  color: #10b981;
+}
+.cite-state.off {
+  color: var(--brand-text-secondary);
+}
+.cite-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--brand-text-secondary);
+}
+.cite-hint code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #eaf2ff;
+  color: #146bff;
+  font-size: 11.5px;
+}
+.cite-save-hint {
+  margin-left: 4px;
   color: #8a6d3b;
 }
 .policy-box {

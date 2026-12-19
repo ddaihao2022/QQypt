@@ -369,6 +369,10 @@ class BotAIConfig(Base):
     #: 默认关：上传资料的人往往没意识到每轮对话都要把这些内容发一遍，
     #: 成本能差 5-10 倍。前端开启时必须弹窗确认。
     knowledge_enabled = Column(Boolean, default=False, nullable=False)
+    #: 回答里是否输出参考资料信息（正文 [S#] 标注 + 文末「参考资料」脚注）。
+    #: 默认开，保持已有机器人的引用行为；关闭只影响给用户看的答案，
+    #: 知识库检索本身照常执行，不影响命中与计费。
+    citation_enabled = Column(Boolean, default=True, nullable=False)
     #: 群里第一次被叫到时的招呼语（可选）
     greeting = Column(Text, nullable=True)
     #: 命中每日上限时的兜底话术

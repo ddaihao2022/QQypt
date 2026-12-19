@@ -23,6 +23,9 @@ class AIBotConfigIn(BaseModel):
     #: 是否启用知识库。关闭时一个字都不拼进提示词 —— 这是成本开关，
     #: 前端开启时必须弹窗确认（每轮对话都会多花几倍 token）
     knowledge_enabled: bool = False
+    #: 回答是否输出参考资料（正文 [S#] 标注 + 文末脚注）。默认开，
+    #: 关闭后仍会使用知识库回答，只是不把来源标注展示给用户。
+    citation_enabled: bool = True
 
     #: 生效场景，逗号分隔
     scenes: str = Field("group,c2c", max_length=32)

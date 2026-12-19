@@ -178,6 +178,10 @@ PATCH /api/v1/bots/{bot_id}/ai/knowledge/{file_id}
   历史问答仍能核对当时依据。
 - 非流式、流式、控制台试跑都走同一后处理；流式 `done` 给最终全文（含脚注），
   QQ 单聊最后一片用最终全文收尾，所以用户最终看到脚注。
+- **输出参考资料开关**：每个机器人可独立配置 `citation_enabled`（默认 `true`，在
+  「机器人详情 → AI 对话 → 知识库」里开关并保存）。关闭后提示词不再要求引用，
+  非流式/流式/试跑的答案都会剥离 `[S#]` 标注且不追加「参考资料」脚注，历史上下文
+  也不会残留标记；知识库检索、命中统计和计费照常，只是来源不展示给用户。
 - 控制台试跑 `POST /bots/{id}/ai/test` 返回 `citations`、`kb_mode`、`kb_hit`、`rerank_used`、`retrieval_ms`；
   流式试跑在 `done` 前发 `{"type":"meta","citations":[...],"kb_mode":...}` 事件。
 
@@ -335,6 +339,7 @@ PATCH /api/v1/bots/{bot_id}/ai/knowledge/{file_id}
 | POST | `/api/v1/bots/{id}/ai/knowledge/index/reset` | 清空向量/标签/FAQ 进度准备重建 |
 | POST | `/api/v1/bots/{id}/ai/test` | 试跑（免费），返回 `citations` 等元数据 |
 | POST | `/api/v1/bots/{id}/ai/test/stream` | 试跑 SSE，`done` 前有 `meta` 事件 |
+| PUT | `/api/v1/bots/{id}/ai` | 保存机器人 AI 配置；`citation_enabled=false` 关闭回答里的参考资料输出（默认 `true`） |
 | GET | `/api/v1/ai/reports/knowledge?bot_id=&days=30&recent_limit=20` | 命中率/准确率/单 token 成本报表 |
 | GET | `/api/v1/ai/logs` | 调用明细（含知识字段、来源快照、标注） |
 | POST | `/api/v1/ai/logs/{log_id}/feedback` | 标正确/错误 `{label, note?}` |
@@ -348,6 +353,7 @@ PATCH /api/v1/bots/{bot_id}/ai/knowledge/{file_id}
 cd backend
 export PYTHONUTF8=1                 # Windows PowerShell: $env:PYTHONUTF8='1'
 python tests/ai_hybrid_rag_test.py  # 78 项：RRF/rerank/表格切块/引用/撤回/增量/阈值/报表端点
+python tests/ai_citation_toggle_test.py  # 38 项：输出参考资料开关（配置/非流式/流式/历史/日志）
 python tests/ai_ingest_test.py      # 表格保留 + FAQ 自动生成/增量
 python tests/ai_quality_report_test.py
 python tests/ai_knowledge_test.py
