@@ -42,7 +42,7 @@ from app.models.ai_chat import (
     AIUsageLog,
     BotAIConfig,
 )
-from app.services import ai_credits, ai_handoff, tokendance
+from app.services import ai_credits, ai_handoff, ai_knowledge_gaps, tokendance
 from app.services.http_pool import get_http_client
 
 logger = logging.getLogger(__name__)
@@ -920,6 +920,14 @@ async def answer(
             session, bot, msg, handoff_cfg,
             question=content, draft="", reason="keyword", keyword=handoff_keyword,
         )
+        await ai_knowledge_gaps.record_handoff(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            question=content,
+            source_reason="handoff_keyword",
+            kb_mode="off",
+        )
         ai_credits.log_usage(
             session,
             user_id=bot.user_id,
@@ -1048,6 +1056,15 @@ async def answer(
             _answer_cache_drop(cache_key)
 
     system_prompt, knowledge = await build_system_prompt(session, cfg, content, handoff=handoff_cfg)
+    # 知识库已启用、大库检索零命中且没有兜底：记一条知识盲区，提示需要补资料
+    if getattr(knowledge, "mode", "") == "miss":
+        await ai_knowledge_gaps.record_miss(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            question=content,
+            kb_mode="miss",
+        )
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
         *history,
@@ -1105,6 +1122,14 @@ async def answer(
         handoff_reply = await ai_handoff.trigger_handoff(
             session, bot, msg, handoff_cfg,
             question=content, draft=cleaned_ai, reason=handoff_reason,
+        )
+        await ai_knowledge_gaps.record_handoff(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            question=content,
+            source_reason="handoff_ai",
+            kb_mode=getattr(knowledge, "mode", "off") or "off",
         )
         if is_tokendance:
             await tokendance.mark_success(session, bot.user_id)
@@ -1516,6 +1541,14 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
             session, bot, msg, handoff_cfg,
             question=content, draft="", reason="keyword", keyword=handoff_keyword,
         )
+        await ai_knowledge_gaps.record_handoff(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            question=content,
+            source_reason="handoff_keyword",
+            kb_mode="off",
+        )
         ai_credits.log_usage(
             session,
             user_id=bot.user_id,
@@ -1634,6 +1667,15 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
                 return
             _answer_cache_drop(cache_key)
     system_prompt, knowledge = await build_system_prompt(session, cfg, content, handoff=handoff_cfg)
+    # 知识库已启用、大库检索零命中且没有兜底：记一条知识盲区，提示需要补资料
+    if getattr(knowledge, "mode", "") == "miss":
+        await ai_knowledge_gaps.record_miss(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            question=content,
+            kb_mode="miss",
+        )
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
         *prior_history,
@@ -1764,6 +1806,14 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
             handoff_reply = await ai_handoff.trigger_handoff(
                 session, bot, msg, handoff_cfg,
                 question=content, draft=cleaned_ai, reason=handoff_reason,
+            )
+            await ai_knowledge_gaps.record_handoff(
+                session,
+                user_id=bot.user_id,
+                bot_id=bot.id,
+                question=content,
+                source_reason="handoff_ai",
+                kb_mode=getattr(knowledge, "mode", "off") or "off",
             )
             latency_h = int((time.perf_counter() - started) * 1000)
             if is_tokendance:

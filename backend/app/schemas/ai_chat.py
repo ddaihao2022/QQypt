@@ -198,3 +198,26 @@ class AIKnowledgeFileUpdateIn(BaseModel):
     """文件级启停；停用后立即不再参与任何召回，重新启用恢复原有索引。"""
 
     enabled: bool
+
+
+class AIKnowledgeGapOut(BaseModel):
+    """知识盲区记录。"""
+
+    id: int
+    bot_id: int
+    question: str
+    source_reason: str
+    kb_mode: str = "off"
+    status: str = "open"
+    note: Optional[str] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+
+    model_config = {"from_attributes": True}
+
+
+class AIKnowledgeGapUpdateIn(BaseModel):
+    """更新盲区状态，可附一句处理备注。"""
+
+    status: Literal["open", "resolved", "ignored"]
+    note: Optional[str] = Field(None, max_length=500)
