@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="知擎智服 KnoPilot 品牌标志">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#146BFF"/><stop offset="0.62" stop-color="#0B3595"/><stop offset="1" stop-color="#27B6FF"/>
+    </linearGradient>
+    <radialGradient id="sparkGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#C9FF3D" stop-opacity="0.55"/><stop offset="1" stop-color="#C9FF3D" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="120" fill="url(#tile)"/>
+  <circle cx="292" cy="118" r="62" fill="url(#sparkGlow)"/>
+  <polygon points="86,212 247,232 247,397 86,365" fill="#FFFFFF"/>
+  <polygon points="426,212 265,232 265,397 426,365" fill="#E0F1FF"/>
+  <polyline points="86,365 247,397 426,365" fill="none" stroke="#A0D2FF" stroke-width="6" stroke-linejoin="round"/>
+  <line x1="256" y1="233" x2="256" y2="399" stroke="#347CFF" stroke-width="7"/>
+  <g stroke="#1B67FF" stroke-width="7" stroke-linecap="round">
+    <line x1="122" y1="272" x2="226" y2="281"/><line x1="122" y1="305" x2="231" y2="315"/><line x1="122" y1="338" x2="205" y2="346"/>
+  </g>
+  <g stroke="#569DEB" stroke-width="7" stroke-linecap="round">
+    <line x1="286" y1="275" x2="384" y2="265"/><line x1="286" y1="308" x2="385" y2="298"/><line x1="286" y1="341" x2="354" y2="334"/>
+  </g>
+  <polygon points="292,62 306,101 347,118 306,135 292,175 278,135 238,118 278,101" fill="#C9FF3D"/>
+  <polygon points="365,136 372,150 389,158 372,166 365,180 358,166 342,158 358,150" fill="#B4F6FF"/>
+  <g fill="#C9FF3D"><circle cx="390" cy="118" r="8"/><circle cx="448" cy="156" r="7"/><circle cx="404" cy="188" r="6"/></g>
+  <g stroke="#C9FF3D" stroke-width="4" stroke-linecap="round"><line x1="394" y1="125" x2="432" y2="152"/><line x1="440" y1="162" x2="412" y2="184"/></g>
+</svg>

@@ -1,0 +1,25 @@
+独立复跑：AStudio 知识盲区雷达分支合并到 master 后（2026-12-19，Lead）
+工作目录：backend；命令：.\\venv\\Scripts\\python.exe tests\\<脚本>
+
+PASS ai_knowledge_gaps_test.py 通过 24 项，失败 0 项
+PASS ai_handoff_test.py 通过 47 项，失败 0 项
+PASS tokendance_integration_test.py 通过 65 项，失败 0 项
+PASS ai_overview_test.py 通过 12 项，失败 0 项
+PASS ai_answer_cache_test.py 通过 32 项，失败 0 项
+PASS ai_perf_opt_test.py 通过 37 项，失败 0 项
+PASS ai_citation_toggle_test.py 通过 38 项，失败 0 项
+PASS ai_hybrid_rag_test.py 通过 78 项，失败 0 项
+PASS ai_ingest_test.py 通过 69 项，失败 0 项
+PASS ai_quality_report_test.py 通过 299 项，失败 0 项
+PASS ai_knowledge_test.py 通过 25 项，失败 0 项
+PASS ai_rag_test.py 通过 18 项，失败 0 项
+PASS ai_embedding_test.py 通过 14 项，失败 0 项
+PASS ai_chat_test.py 通过 44 项，失败 0 项
+PASS ai_chat_mock_test.py 通过 30 项，失败 0 项
+PASS ai_audit_risk_test.py 通过 24 项，失败 0 项
+PASS ai_stream_test.py 通过 7 项，失败 0 项
+TOTAL_PASSED=863
+
+前端：npm run build 成功；npm run check:render：53 个文件，失败 0。
+生产：ypt-backend healthy，镜像 sha256:ea0701d172b8af32f94a40e4e3244a364823b2add7c4aa82adcd81c038d0fcf5；
+数据库表 ai_knowledge_gaps 存在；web 入口 assets/index-CxdkdMa8.js，AIKnowledgeGaps-8eP7yQeI.js 已在线。

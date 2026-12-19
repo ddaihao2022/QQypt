@@ -1,0 +1,12 @@
+项目详细说明.md  0.02 MiB
+知擎智服-项目介绍.pdf  2.15 MiB
+知擎智服-一页案例卡.pdf  1.48 MiB
+知擎智服-AStudio执行实据-知识盲区雷达.pdf  0.82 MiB
+AStudio执行实据-附件\01-AStudio执行结果-知识盲区雷达.png  0.18 MiB
+AStudio执行实据-附件\AStudio原生执行实据-知识盲区雷达.md  0.01 MiB
+AStudio执行实据-附件\verification-backend-summary.txt  0 MiB
+images\知擎智服-封面-16x9.png  0.39 MiB
+images\知擎智服-技术架构-16x9.png  0.35 MiB
+images\知擎智服-品牌标志.png  0.16 MiB
+images\知擎智服-品牌标志.svg  0 MiB
+images\知擎智服-一页案例卡.png  0.89 MiB
