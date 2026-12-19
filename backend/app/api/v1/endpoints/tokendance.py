@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Response, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,11 +32,24 @@ async def tokendance_status(
 
 @router.post("/ai/tokendance/authorize", summary="生成 TokenDance OAuth PKCE 授权地址")
 async def tokendance_authorize(
+    response: Response,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """生成一次性 state + S256 PKCE，返回授权页地址；前端整页跳转，不在浏览器保存 Key。"""
-    url = await tokendance.create_authorize_url(db, user.id)
+    url, state = await tokendance.create_authorize_url(db, user.id)
+    ttl = max(60, int(settings.TOKENDANCE_OAUTH_STATE_TTL_SECONDS or 600))
+    # TokenDance 只回传 code；state 随 callback_url 的查询串回传，并用短期 HttpOnly
+    # Cookie 兜底。Cookie 存的是随机 state（不是 API Key），回调成功后立即清除。
+    response.set_cookie(
+        key="td_oauth_tx",
+        value=state,
+        max_age=ttl,
+        httponly=True,
+        secure=tokendance.callback_url().lower().startswith("https://"),
+        samesite="lax",
+        path="/api/v1/ai/tokendance",
+    )
     return {
         "authorize_url": url,
         "app_url": settings.TOKENDANCE_APP_URL,
@@ -50,6 +63,7 @@ async def tokendance_callback(
     code: str | None = Query(None),
     state: str | None = Query(None),
     error: str | None = Query(None),
+    state_cookie: str | None = Cookie(None, alias="td_oauth_tx"),
     db: AsyncSession = Depends(get_db),
 ):
     """TokenDance 重定向入口：服务端用 PKCE verifier 换 Key 后只重定向回前端状态页。
@@ -58,8 +72,9 @@ async def tokendance_callback(
     只携带固定错误码查询参数，绝不把授权码或 API Key 暴露给前端 URL/日志。
     """
     try:
+        effective_state = state or (state_cookie if isinstance(state_cookie, str) else None)
         ok, result = await tokendance.handle_oauth_callback(
-            db, code=code, state=state, error=error
+            db, code=code, state=effective_state, error=error
         )
     except Exception as exc:  # noqa: BLE001 - 回调必须尽量回到前端给出可读结果
         logger.warning("TokenDance 授权回调异常：%s", type(exc).__name__)
@@ -69,7 +84,9 @@ async def tokendance_callback(
             pass
         ok, result = False, "callback_failed"
     target = tokendance.frontend_result_url(error="" if ok else result)
-    return RedirectResponse(url=target, status_code=status.HTTP_302_FOUND)
+    redirect = RedirectResponse(url=target, status_code=status.HTTP_302_FOUND)
+    redirect.delete_cookie(key="td_oauth_tx", path="/api/v1/ai/tokendance")
+    return redirect
 
 
 @router.delete("/ai/tokendance", summary="断开 TokenDance 授权连接")

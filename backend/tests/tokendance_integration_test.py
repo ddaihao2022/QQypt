@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, select
 
@@ -147,14 +147,21 @@ async def main() -> None:
             print("\n[2] OAuth 授权发起、回调换 Key、加密存储、一次性 state")
             status0 = await td_api.tokendance_status(user=user, db=db)
             check("未连接时状态 disconnected", status0["connected"] is False and status0["status"] == "disconnected")
-            authz = await td_api.tokendance_authorize(user=user, db=db)
+            authz_resp = Response()
+            authz = await td_api.tokendance_authorize(authz_resp, user=user, db=db)
             parsed = urlparse(authz["authorize_url"])
             qs = parse_qs(parsed.query)
-            state = qs["state"][0]
+            callback_param = qs["callback_url"][0]
+            callback_qs = parse_qs(urlparse(callback_param).query)
+            state = callback_qs["state"][0]
             challenge_1 = qs["code_challenge"][0]
-            check("authorize 接口返回含一次性 state 的 URL", bool(state) and qs.get("key_name") == ["QBOT"] and qs.get("app_url") == ["https://qbot.example.test/"])
+            check("authorize 接口返回的 callback_url 自带一次性 state", bool(state) and qs.get("key_name") == ["QBOT"] and qs.get("app_url") == ["https://qbot.example.test/"])
+            check("state 不依赖 TokenDance 透传顶层未知参数", "state" not in qs and callback_param.startswith("https://qbot.example.test/api/v1/ai/tokendance/callback?state="), callback_param)
+            authz_cookie = authz_resp.headers.get("set-cookie", "")
+            check("authorize 同时下发 HttpOnly/Lax/Secure 短期 state Cookie 兜底", state in authz_cookie and "httponly" in authz_cookie.lower() and "samesite=lax" in authz_cookie.lower() and "secure" in authz_cookie.lower() and "path=/api/v1/ai/tokendance" in authz_cookie.lower(), authz_cookie[:120])
             st_rows = (await db.execute(select(TokenDanceOAuthState).where(TokenDanceOAuthState.user_id == user.id))).scalars().all()
             check("state 只存 SHA-256，不存原文", len(st_rows) == 1 and st_rows[0].state_hash == hashlib.sha256(state.encode()).hexdigest() and st_rows[0].state_hash != state)
+            check("持久化的 callback_url 带 state 且无 API Key", st_rows[0].callback_url == callback_param and USER_KEY not in st_rows[0].callback_url)
             ver_plain = decrypt_secret(st_rows[0].code_verifier_encrypted)
             check("code_verifier 服务端加密保存且匹配 challenge", is_encrypted(st_rows[0].code_verifier_encrypted) and verifier != ver_plain and tokendance._b64url(hashlib.sha256(ver_plain.encode()).digest()) == challenge_1)
 
@@ -178,10 +185,14 @@ async def main() -> None:
             replay = await td_api.tokendance_callback(code="oauth-code-1", state=state, error=None, db=db)
             check("同一 state 重放被拒绝且不再换 Key", replay.headers["location"].endswith("/ai?tokendance_error=invalid_state") and len(captured_exchange) == before_n, replay.headers["location"])
             # 用户拒绝授权
-            authz2 = await td_api.tokendance_authorize(user=user, db=db)
-            state2 = parse_qs(urlparse(authz2["authorize_url"]).query)["state"][0]
-            denied = await td_api.tokendance_callback(code=None, state=state2, error="access_denied", db=db)
-            check("用户拒绝授权回前端 access_denied 且消耗 state", denied.headers["location"].endswith("/ai?tokendance_error=access_denied") and len(captured_exchange) == before_n, denied.headers["location"])
+            authz2_resp = Response()
+            authz2 = await td_api.tokendance_authorize(authz2_resp, user=user, db=db)
+            callback2 = parse_qs(urlparse(authz2["authorize_url"]).query)["callback_url"][0]
+            state2 = parse_qs(urlparse(callback2).query)["state"][0]
+            # 复现生产实际回调：TokenDance 只回传 ?code=...，不返回顶层 state；
+            # 这里模拟没有 query state 时用 authorize 下发的 Cookie 取回事务。
+            denied = await td_api.tokendance_callback(code=None, state=None, error="access_denied", state_cookie=state2, db=db)
+            check("仅靠 Cookie 兜底也能完成回调并回前端 access_denied 消耗 state", denied.headers["location"].endswith("/ai?tokendance_error=access_denied") and len(captured_exchange) == before_n and "td_oauth_tx" in denied.headers.get("set-cookie", ""), denied.headers["location"])
             check("拒绝授权不会破坏已连接 Key", (await tokendance.get_authorization(db, user.id)).key_masked == auth.key_masked)
 
             print("\n[3] OAuth 换 Key 失败/异常路径")
@@ -312,8 +323,9 @@ async def main() -> None:
                 captured_exchange.append((code, code_verifier))
                 return NEW_KEY
             tokendance.exchange_code = fake_exchange_new
-            authz3 = await td_api.tokendance_authorize(user=user, db=db)
-            state3 = parse_qs(urlparse(authz3["authorize_url"]).query)["state"][0]
+            authz3 = await td_api.tokendance_authorize(Response(), user=user, db=db)
+            callback3 = parse_qs(urlparse(authz3["authorize_url"]).query)["callback_url"][0]
+            state3 = parse_qs(urlparse(callback3).query)["state"][0]
             again = await td_api.tokendance_callback(code="oauth-code-new", state=state3, error=None, db=db)
             auth = await tokendance.get_authorization(db, user.id)
             await db.refresh(auth)

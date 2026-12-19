@@ -132,8 +132,15 @@ def build_authorize_url(code_challenge: str, callback: str) -> str:
     return f"{settings.TOKENDANCE_AUTH_URL}?{urlencode(params)}"
 
 
-async def create_authorize_url(session: AsyncSession, user_id: int) -> str:
-    """为当前登录用户创建一次性 PKCE state 并返回 TokenDance 授权地址。"""
+async def create_authorize_url(session: AsyncSession, user_id: int) -> tuple[str, str]:
+    """为当前登录用户创建一次性 PKCE state，返回 ``(授权地址, state)``。
+
+    TokenDance 官方 OAuth 文档只保证回调带回 ``code``，不会原样回传额外的 ``state``
+    查询参数。因此本实现把 state 放进 ``callback_url`` 自身的查询串（TokenDance 会在
+    callback_url 上追加/合并 code/error），同时 authorize 接口还会把它写入短期
+    HttpOnly SameSite=Lax Cookie，回调时二者可互为兜底。state 仍是一次性的，
+    数据库只保存 SHA-256，绝不放日志。
+    """
     now = datetime.utcnow()
     # 顺手清理过期 state，避免表长期堆积
     await session.execute(
@@ -143,20 +150,22 @@ async def create_authorize_url(session: AsyncSession, user_id: int) -> str:
     state = secrets.token_urlsafe(32)
     callback = callback_url()
     ttl = max(60, int(settings.TOKENDANCE_OAUTH_STATE_TTL_SECONDS or 600))
+    sep = "&" if "?" in callback else "?"
+    callback_with_state = f"{callback}{sep}{urlencode({'state': state})}"
     session.add(
         TokenDanceOAuthState(
             state_hash=_state_hash(state),
             user_id=user_id,
             code_verifier_encrypted=encrypt_secret(verifier),
-            callback_url=callback[:500],
+            callback_url=callback_with_state[:500],
             expires_at=now + timedelta(seconds=ttl),
             created_at=now,
         )
     )
     await session.commit()
-    # state 只出现在授权 URL 中供 TokenDance 回调带回；数据库只保存 SHA-256
-    base = build_authorize_url(challenge, callback)
-    return f"{base}&{urlencode({'state': state})}"
+    # state 只出现在 callback_url（以及短期 HttpOnly Cookie）中供回调带回；
+    # 数据库只保存 SHA-256，不放在顶层授权参数里依赖平台透传。
+    return build_authorize_url(challenge, callback_with_state), state
 
 
 async def exchange_code(code: str, code_verifier: str) -> str:

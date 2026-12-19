@@ -60,10 +60,10 @@ AI_CREDIT_PURCHASE_ENABLED=false
 2. 后端生成：
    - `code_verifier`：`secrets.token_urlsafe(64)`（86 字符，合法 PKCE 字符集），仅服务端加密保存；
    - `code_challenge = base64url(SHA256(verifier))`，`code_challenge_method=S256`；
-   - 一次性随机 `state`，数据库只存 `SHA-256(state)`，10 分钟有效；`state` 放授权 URL，不落日志；
+   - 一次性随机 `state`，数据库只存 `SHA-256(state)`，10 分钟有效；TokenDance 官方回调只保证带回 `code`、不保证透传额外顶层 `state`，因此 `state` 放进 `callback_url` 自身的查询串（`callback_url?...&state=...`，平台追加 `code` 后会原样回到回调），同时写入短期 `HttpOnly + SameSite=Lax + Secure` Cookie `td_oauth_tx` 兜底；不落日志；
    - `callback_url`、`app_url`、`key_name=QBOT`，拼出 TokenDance 授权地址返回给前端整页跳转。
-3. TokenDance 回调 `GET /api/v1/ai/tokendance/callback?code=...&state=...`（无需登录态，靠高熵一次性 state + PKCE 防伪）：
-   - 查 state 哈希、校验未过期，**取到即删除**（重放返回 `invalid_state`）；用户拒绝授权则返回 `access_denied`；
+3. TokenDance 回调 `GET /api/v1/ai/tokendance/callback?code=...`（无需登录态，靠高熵一次性 state + PKCE 防伪；优先读取回调查询串里的 `state`，没有则读短期 `td_oauth_tx` Cookie）：
+   - 查 state 哈希、校验未过期，**取到即删除**（重放返回 `invalid_state`），回调响应立即清除 `td_oauth_tx` Cookie；用户拒绝授权则返回 `access_denied`；
    - 服务端用 `code + code_verifier + code_challenge_method=S256` 调
      `POST https://tokendance.space/portal/api/v1/auth/keys` 换取 `{key}`；
    - Key 用平台主密钥 `encrypt_secret`（AES-GCM）加密落库，只保存首尾脱敏 `key_masked`；
@@ -131,7 +131,7 @@ TokenDance 端点 `429` 的额度语义以响应头为准，不把普通限流�
 
 ## 7. 测试与上线
 
-- 新测试 `backend/tests/tokendance_integration_test.py`（62 项）：PKCE、授权 URL、state/verifier 加密与一次性、
+- 新测试 `backend/tests/tokendance_integration_test.py`（65 项）：PKCE、授权 URL、callback_url 自带 state / Cookie 兜底、state/verifier 加密与一次性、
   回调换 Key、密文存储/脱敏、拒绝与重放、网关请求头/模型/SSE、恢复动作闭环、默认 TokenDance 且无 QBot 额度仍可回答、
   preview/stream_preview/stream_answer、旧额度购买下线、模型目录过滤缓存、成员 Key/用户 Key 分润价目、断开连接。
 - 既有 AI 回归脚本使用显式 `ai_source="platform"` 验证核心对话/知识库/引用/缓存/风险逻辑仍通过。
