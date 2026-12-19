@@ -20,6 +20,7 @@ from datetime import datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     Float,
@@ -149,6 +150,7 @@ class AIUsageLog(Base):
     __table_args__ = (
         Index("ix_ai_usage_bot_created", "bot_id", "created_at"),
         Index("ix_ai_usage_user_created", "user_id", "created_at"),
+        Index("ix_ai_usage_kb_mode_created", "kb_mode", "created_at"),
         Index("ix_ai_usage_created_brin", "created_at", postgresql_using="brin"),
     )
 
@@ -169,6 +171,23 @@ class AIUsageLog(Base):
     latency_ms = Column(Integer, nullable=True)
     ok = Column(Boolean, default=True, nullable=False)
     error = Column(String(300), nullable=True)
+
+    # ---- 知识库可观测性 ----
+    #: 本次问答的知识库策略：
+    #: off=未启用/没有可用文件；full=小库全量；retrieval=大库混合检索命中；
+    #: fallback_full=检索未命中但退回全量；miss=检索未命中且没有兜底。
+    kb_mode = Column(String(16), default="off", nullable=False)
+    #: 本次回答是否带着知识库内容（检索命中或全量成功注入）
+    kb_hit = Column(Boolean, default=False, nullable=False)
+    #: 带进提示词的来源数量（检索为 top-K，全量为启用的文件数）
+    kb_chunks = Column(Integer, default=0, nullable=False)
+    #: 答案里展示/使用的来源快照（JSON 数组，含文件、段落和摘录）。
+    #: 用快照而不是每次回查文件：资料后续被修改或撤回，历史问答仍能核对当时引用了什么。
+    kb_citations = Column(Text, nullable=True)
+    #: 是否真正经过了 rerank 模型重排（没配重排模型或失败时保持 RRF 顺序，此列为 False）
+    rerank_used = Column(Boolean, default=False, nullable=False)
+    #: 混合检索总耗时（毫秒）。只覆盖召回/融合/重排，不含大模型生成。
+    retrieval_ms = Column(Integer, nullable=True)
 
     # ---- 内容审计 ----
     #: 用户提问（截断到 2000 字，够回看原文）
@@ -205,7 +224,14 @@ class AIKnowledgeFile(Base):
     #: 提取出的正文字符数，前端用来提示「这份文件占了多少上下文」
     chars = Column(Integer, default=0, nullable=False)
     content = Column(Text, nullable=False)
+    #: 文件级启停。关闭后不参与全量注入、关键词召回、向量召回与 FAQ 召回；
+    #: 数据、分块、向量和 FAQ 都保留，重新打开即可恢复，不用重新花成本建索引。
+    enabled = Column(Boolean, default=True, nullable=False)
+    #: 正文 SHA-256（摄取幂等 / 增量索引用）：同一文件重复上传相同内容直接跳过，
+    #: 内容变了只替换这一个文件的分块，其它文件已有的向量与索引不动。
+    content_hash = Column(String(64), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, nullable=True)
 
 
 class AIKnowledgeChunk(Base):
@@ -244,6 +270,76 @@ class AIKnowledgeChunk(Base):
     embedding_dim = Column(Integer, nullable=True)
     #: 建索引的时间，前端用来显示「已建/未建」
     indexed_at = Column(DateTime, nullable=True)
+    #: 该块是否已经跑过 FAQ 自动生成（成功或失败都标记，避免一块坏数据卡死整批）
+    faq_indexed_at = Column(DateTime, nullable=True)
+
+
+class AIKnowledgeFAQ(Base):
+    """从知识库分块自动生成的 FAQ，作为额外的一路召回来源。
+
+    FAQ 不是独立资料：它始终挂在原始文件和分块上，引用时回指原文件的段落，
+    文件被停用/删除/更新时随文件一起失效，避免答案引用一份已撤回的资料。
+    """
+
+    __tablename__ = "ai_knowledge_faqs"
+    __table_args__ = (
+        Index("ix_ai_kb_faq_bot_file", "bot_id", "file_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    bot_id = Column(
+        Integer, ForeignKey("bots.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    file_id = Column(
+        Integer,
+        ForeignKey("ai_knowledge_files.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    #: 来源分块。分块删除时置空，FAQ 本身由文件级联删除。
+    source_chunk_id = Column(
+        Integer,
+        ForeignKey("ai_knowledge_chunks.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    question = Column(Text, nullable=False)
+    answer = Column(Text, nullable=False)
+    #: 空格分隔的检索词（问题 + 答案），供关键词召回直接集合运算
+    tokens = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class AIAnswerFeedback(Base):
+    """问答正确性的人工标注（质量报表的准确率分子/分母）。
+
+    准确率不能靠模型自评，也不该拿「有没有引用」冒充。这里让机器人主人在
+    质量报表里对成功问答标「正确 / 错误」，报表按已标注样本计算准确率和标注覆盖率。
+    """
+
+    __tablename__ = "ai_answer_feedback"
+    __table_args__ = (
+        UniqueConstraint("log_id", name="uq_ai_answer_feedback_log"),
+        CheckConstraint(
+            "label IN ('correct', 'incorrect')",
+            name="ck_ai_answer_feedback_label",
+        ),
+        Index("ix_ai_answer_feedback_user_created", "user_id", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    log_id = Column(
+        Integer,
+        ForeignKey("ai_usage_logs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    #: 与 ai_usage_logs.user_id 同口径（机器人主人），不加用户外键以保持日志表的高频写入特性
+    user_id = Column(Integer, nullable=False)
+    #: correct / incorrect
+    label = Column(String(16), nullable=False)
+    note = Column(String(500), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class BotAIConfig(Base):

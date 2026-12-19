@@ -99,8 +99,9 @@
                 {{ form.knowledge_enabled ? '已启用' : '未启用' }}
               </span>
               <span v-if="form.knowledge_enabled" class="kb-mode">
-                当前 {{ totalChars.toLocaleString() }} 字 ·
-                {{ totalChars > fullInjectLimit ? '关键词检索模式' : '全量拼接模式' }}
+                当前启用 {{ fmtNum(totalChars) }} 字 ·
+                {{ totalChars > fullInjectLimit ? '混合检索模式（向量 + 关键词 + FAQ）' : '全量拼接模式' }}
+                <template v-if="disabledCount > 0"> · 已停用 {{ disabledCount }} 份</template>
               </span>
             </div>
             <div v-if="!form.knowledge_enabled" class="kb-off-tip">
@@ -122,12 +123,26 @@
 
             <div v-if="kbFiles.length" class="kb-list">
               <div v-for="f in kbFiles" :key="f.id" class="kb-item">
+                <a-switch
+                  :checked="f.enabled !== false"
+                  :loading="togglingKbIds.includes(f.id)"
+                  size="small"
+                  @change="(checked) => toggleKbFile(f, checked)"
+                />
                 <FileTextOutlined class="kb-icon" />
-                <span class="kb-name">{{ f.filename }}</span>
-                <span class="kb-meta">{{ f.chars.toLocaleString() }} 字</span>
+                <span :class="['kb-name', { 'kb-name-off': f.enabled === false }]" :title="f.filename">
+                  {{ f.filename }}
+                </span>
+                <span v-if="f.enabled === false" class="kb-off-tag">已停用</span>
+                <span class="kb-meta">{{ fmtNum(f.chars) }} 字</span>
                 <a class="kb-del" @click="removeKb(f)">删除</a>
               </div>
-              <div class="kb-total">共 {{ kbFiles.length }} 个文件 · {{ totalChars.toLocaleString() }} 字</div>
+              <div class="kb-total">
+                共 {{ kbFiles.length }} 个文件 · 启用 {{ fmtNum(totalChars) }} 字
+                <template v-if="disabledCount > 0">
+                  · 已停用 {{ disabledCount }} 份（立即不参与检索，重新启用无需重建）
+                </template>
+              </div>
             </div>
             <div v-else-if="!kbLoading" class="kb-empty">还没有上传文件</div>
           </a-form-item>
@@ -287,6 +302,12 @@
             <a-descriptions-item label="模型">{{ testResult.model || '—' }}</a-descriptions-item>
             <a-descriptions-item label="输入 token">{{ testResult.tokens_in }}</a-descriptions-item>
             <a-descriptions-item label="输出 token">{{ testResult.tokens_out }}</a-descriptions-item>
+            <a-descriptions-item v-if="testResult.kb_mode" label="知识库" :span="2">
+              {{ kbModeText(testResult.kb_mode) }}
+              <template v-if="testResult.kb_mode !== 'off'">
+                <span class="hint">{{ kbRunSummary(testResult) }}</span>
+              </template>
+            </a-descriptions-item>
             <a-descriptions-item label="折合消耗" :span="2">
               {{ testResult.cost_tokens }} token
               <span class="hint">（正式调用会扣这么多）</span>
@@ -304,6 +325,50 @@
             {{ testResult.answer }}
           </div>
 
+          <!-- 参考来源：非流式与流式 meta 事件共用；meta 先到就先展示 -->
+          <div v-if="visibleCitations.length" class="source-block">
+            <div class="source-head">
+              <span class="source-title">参考来源 · {{ visibleCitations.length }} 条</span>
+              <span v-if="hasUncitedSource" class="source-warn">
+                <WarningOutlined />
+                有来源未在答案正文中标注，请核对原文
+              </span>
+              <span v-else class="source-ok">
+                <CheckCircleOutlined />
+                答案内已标注来源
+              </span>
+            </div>
+            <div class="source-grid">
+              <div
+                v-for="(c, i) in visibleCitations"
+                :key="c.source_id || c.chunk_id || c.faq_id || i"
+                class="source-card"
+                :class="{ 'is-uncited': !c.cited }"
+              >
+                <div class="source-card-head">
+                  <a-tag v-if="c.source_id" color="blue" :bordered="false" class="source-id">
+                    {{ c.source_id }}
+                  </a-tag>
+                  <FileTextOutlined class="source-icon" />
+                  <span class="source-file" :title="c.filename || ''">
+                    {{ c.filename || '未知文件' }}
+                  </span>
+                </div>
+                <div class="source-tags">
+                  <a-tag color="default" :bordered="false">{{ citeLocation(c) }}</a-tag>
+                  <a-tag v-if="c.kind === 'faq'" color="purple" :bordered="false">FAQ</a-tag>
+                  <a-tag :color="c.cited ? 'green' : 'orange'" :bordered="false">
+                    {{ c.cited ? '答案内已标注' : '未在答案中标注' }}
+                  </a-tag>
+                </div>
+                <a-tooltip v-if="c.quote" :title="c.quote" placement="topLeft">
+                  <div class="source-quote">摘录：{{ c.quote }}</div>
+                </a-tooltip>
+                <div v-else class="source-quote source-quote--empty">暂无摘录</div>
+              </div>
+            </div>
+          </div>
+
           <a-collapse v-if="testResult && testResult.system_prompt">
             <a-collapse-panel key="sys" header="看看实际拼出来的系统提示词">
               <pre class="sys-prompt">{{ testResult.system_prompt }}</pre>
@@ -319,7 +384,13 @@
 import { ref, reactive, computed, onMounted, nextTick, h } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
-import { FileTextOutlined, SafetyCertificateOutlined, UploadOutlined } from '@ant-design/icons-vue'
+import {
+  CheckCircleOutlined,
+  FileTextOutlined,
+  SafetyCertificateOutlined,
+  UploadOutlined,
+  WarningOutlined,
+} from '@ant-design/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { detailText } from '@/api'
 import { useAuthStore } from '@/stores/auth'
@@ -340,6 +411,8 @@ const creditBalance = ref(0)
 const testInput = ref('')
 const testResult = ref(null)
 const testCard = ref(null)
+//: 流式试跑的 meta 事件（来源 + 检索元数据），done 时并入 testResult
+const streamMeta = ref(null)
 
 // 人设模板
 const personas = ref([])
@@ -360,10 +433,84 @@ const kbFiles = ref([])
 const kbLoading = ref(false)
 const uploading = ref(false)
 const totalChars = ref(0)
+//: 正在切换启停的文件 id
+const togglingKbIds = ref([])
 const acceptTypes = '.txt,.md,.markdown,.csv,.json,.yml,.yaml,.pdf,.docx,.xlsx'
 const acceptLabel = 'txt / md / csv / json / pdf / docx / xlsx'
 //: 和后端 knowledge_rag.FULL_INJECT_LIMIT 保持一致：超过它就走检索
 const fullInjectLimit = 8000
+
+/** 数字兜底：空值 / 异常值不显示成 NaN */
+const num = (v, fallback = 0) => {
+  if (v === null || v === undefined || v === '') return fallback
+  const n = Number(v)
+  return Number.isFinite(n) ? n : fallback
+}
+const fmtNum = (v) => num(v).toLocaleString('zh-CN')
+
+/** 已停用（不参与检索）的文件数量 */
+const disabledCount = computed(() => kbFiles.value.filter((f) => f.enabled === false).length)
+
+/** 知识库检索模式的中文说明 */
+function kbModeText(mode) {
+  if (!mode) return ''
+  return (
+    {
+      off: '未启用知识库',
+      full: '全量拼接',
+      retrieval: '混合检索',
+      fallback_full: '检索未命中，已退回全量拼接',
+      miss: '检索未命中',
+    }[mode] || String(mode)
+  )
+}
+
+/** 试跑结果里的来源数组（容错：缺失 / 字符串 JSON 都转成数组） */
+function citationsOf(result) {
+  if (!result) return []
+  let list = result.citations
+  if (typeof list === 'string') {
+    try {
+      list = JSON.parse(list)
+    } catch (e) {
+      list = []
+    }
+  }
+  return Array.isArray(list) ? list.filter((c) => c && typeof c === 'object') : []
+}
+
+/** 来源位置：全文 / 第 N 段 / FAQ 对应段落未知 */
+function citeLocation(c) {
+  if (!c) return ''
+  if (c.kind === 'full') return '全文'
+  const paragraph = num(c.paragraph)
+  if (paragraph > 0) return `第 ${paragraph} 段`
+  if (c.kind === 'faq') return 'FAQ'
+  return '段落未知'
+}
+
+/** 试跑结果中的检索概况：命中块数 / 重排 / 耗时 */
+function kbRunSummary(result) {
+  if (!result || !result.kb_mode || result.kb_mode === 'off') return ''
+  const chunks =
+    result.kb_chunks !== undefined && result.kb_chunks !== null
+      ? num(result.kb_chunks)
+      : citationsOf(result).length
+  const parts = [result.kb_hit ? `命中 ${chunks} 块` : '未命中']
+  if (result.rerank_used) parts.push('已重排')
+  if (result.retrieval_ms !== undefined && result.retrieval_ms !== null) {
+    parts.push(`检索 ${fmtNum(result.retrieval_ms)} ms`)
+  }
+  return '· ' + parts.join(' · ')
+}
+
+//: 当前要展示的来源：非流式用 testResult，流式 meta 一到就先用 streamMeta
+const visibleCitations = computed(() => {
+  if (testResult.value && testResult.value.ok) return citationsOf(testResult.value)
+  if (streaming.value && streamMeta.value) return citationsOf(streamMeta.value)
+  return []
+})
+const hasUncitedSource = computed(() => visibleCitations.value.some((c) => !c.cited))
 
 /** 开知识库要花更多 token，必须让人明确点一次同意 */
 function toggleKnowledge(checked) {
@@ -376,7 +523,7 @@ function toggleKnowledge(checked) {
   const modeText =
     chars > fullInjectLimit
       ? `当前资料 ${chars.toLocaleString()} 字，已超过 ${fullInjectLimit.toLocaleString()} 字阈值：` +
-        `会走「关键词检索」，每轮只发送命中的几段，消耗相对可控，但可能漏掉部分资料。`
+        `会走「混合检索（向量 + 关键词 + FAQ）」，每轮只发送命中的几段，消耗相对可控；未配置向量模型时自动降级为关键词召回。`
       : `当前资料 ${chars.toLocaleString()} 字，未超过 ${fullInjectLimit.toLocaleString()} 字阈值：` +
         `会全量拼进提示词，每一轮对话的输入都要多带这么多字。`
 
@@ -390,7 +537,7 @@ function toggleKnowledge(checked) {
       h(
         'p',
         { style: 'margin:0 0 10px' },
-        '开启后，每一轮对话都会把知识库内容一并发给模型。按当前模型定价，额度消耗通常是原来的 5–10 倍。'
+        '开启后，每一轮对话都会把知识库内容（全量拼接时是全部启用资料，混合检索时是命中的几段）一并发给模型，额度消耗会明显高于不启用知识库。'
       ),
       h('p', { style: 'margin:0 0 10px;color:#f59e0b;font-weight:600' }, modeText),
       h(
@@ -455,13 +602,54 @@ async function load() {
 async function loadKnowledge() {
   kbLoading.value = true
   try {
-    const { data } = await aiChatApi.listKnowledge(botId)
-    kbFiles.value = data.items || []
-    totalChars.value = data.total_chars || 0
+    const resp = await aiChatApi.listKnowledge(botId)
+    const data = resp?.data && typeof resp.data === 'object' ? resp.data : {}
+    const items = Array.isArray(data.items) ? data.items : []
+    kbFiles.value = items
+      .filter((f) => f && typeof f === 'object')
+      .map((f) => ({
+        ...f,
+        // 旧接口没有 enabled 字段时按启用处理
+        enabled: f.enabled !== false,
+        chars: num(f.chars),
+      }))
+    // total_chars 是启用文件总字数（停用文件不计入）
+    totalChars.value =
+      data.total_chars === undefined || data.total_chars === null
+        ? kbFiles.value
+            .filter((f) => f.enabled)
+            .reduce((sum, f) => sum + num(f.chars), 0)
+        : num(data.total_chars)
   } catch (e) {
     kbFiles.value = []
+    totalChars.value = 0
   } finally {
     kbLoading.value = false
+  }
+}
+
+/** 单份资料启停：停用立即不参与检索，向量索引与 FAQ 保留，重新启用无需重建 */
+async function toggleKbFile(f, checked) {
+  if (!f || f.id === undefined || f.id === null) return
+  if (togglingKbIds.value.includes(f.id)) return
+  const next = !!checked
+  const prev = f.enabled !== false
+  if (prev === next) return
+
+  f.enabled = next // 乐观更新，失败回滚
+  togglingKbIds.value = [...togglingKbIds.value, f.id]
+  try {
+    await aiChatApi.updateKnowledge(botId, f.id, { enabled: next })
+    message.success(
+      next ? `已启用「${f.filename || '这份资料'}」` : `已停用「${f.filename || '这份资料'}」，立即不再参与检索`
+    )
+    await loadKnowledge()
+  } catch (error) {
+    f.enabled = prev
+    const text = detailText(error?.response?.data?.detail)
+    message.error(text || '操作失败，请稍后重试')
+  } finally {
+    togglingKbIds.value = togglingKbIds.value.filter((id) => id !== f.id)
   }
 }
 
@@ -475,8 +663,9 @@ function applyPersona(code) {
 async function uploadFile({ file }) {
   uploading.value = true
   try {
-    const { data } = await aiChatApi.uploadKnowledge(botId, file)
-    message.success(`已添加「${data.filename}」（${data.chars.toLocaleString()} 字）`)
+    const resp = await aiChatApi.uploadKnowledge(botId, file)
+    const data = resp?.data || {}
+    message.success(`已添加「${data.filename || file?.name || '文件'}」（${fmtNum(data.chars)} 字）`)
     await loadKnowledge()
   } catch (error) {
     const text = detailText(error?.response?.data?.detail)
@@ -532,9 +721,10 @@ async function runTest() {
   }
   testing.value = true
   testResult.value = null
+  streamMeta.value = null
   try {
     const resp = await aiChatApi.test(botId, testInput.value.trim())
-    testResult.value = resp.data
+    testResult.value = resp?.data && typeof resp.data === 'object' ? resp.data : null
   } finally {
     testing.value = false
   }
@@ -559,6 +749,7 @@ async function runStreamTest() {
   streaming.value = true
   streamText.value = ''
   testResult.value = null
+  streamMeta.value = null
   try {
     const resp = await fetch(`/api/v1/bots/${botId}/ai/test/stream`, {
       method: 'POST',
@@ -597,11 +788,22 @@ async function runStreamTest() {
         }
         if (evt.type === 'delta') {
           streamText.value += evt.text
+        } else if (evt.type === 'meta') {
+          // 来源与检索元数据先于正文到达，先缓存，done 时并入 testResult
+          streamMeta.value = {
+            citations: Array.isArray(evt.citations) ? evt.citations : [],
+            kb_mode: evt.kb_mode || '',
+            kb_hit: !!evt.kb_hit,
+            kb_chunks: evt.kb_chunks ?? (Array.isArray(evt.citations) ? evt.citations.length : 0),
+            rerank_used: !!evt.rerank_used,
+            retrieval_ms: evt.retrieval_ms ?? 0,
+          }
         } else if (evt.type === 'done') {
           // 结束后交给上面的统计表 + 正文块显示，避免两处重复
+          const meta = streamMeta.value || {}
           testResult.value = {
             ok: true,
-            answer: evt.text,
+            answer: evt.text || '',
             error: '',
             model: '',
             model_code: '',
@@ -610,6 +812,12 @@ async function runStreamTest() {
             cost_tokens: (evt.tokens_in || 0) + (evt.tokens_out || 0) * 3,
             latency_ms: 0,
             system_prompt: '',
+            citations: Array.isArray(meta.citations) ? meta.citations : [],
+            kb_mode: meta.kb_mode || '',
+            kb_hit: !!meta.kb_hit,
+            kb_chunks: meta.kb_chunks ?? (Array.isArray(meta.citations) ? meta.citations.length : 0),
+            rerank_used: !!meta.rerank_used,
+            retrieval_ms: meta.retrieval_ms ?? 0,
           }
           streamText.value = ''
         } else if (evt.type === 'error') {
@@ -730,6 +938,20 @@ onMounted(load)
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.kb-name-off {
+  color: var(--brand-text-secondary);
+  text-decoration: line-through;
+  text-decoration-color: rgba(91, 100, 114, 0.45);
+}
+.kb-off-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1.6;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--brand-text-secondary);
+  background: #eef1f5;
+}
 .kb-meta {
   font-size: 12px;
   color: var(--brand-text-secondary);
@@ -749,6 +971,107 @@ onMounted(load)
   margin-top: 8px;
   font-size: 12px;
   color: var(--brand-text-secondary);
+}
+/* ---------------- 试跑参考来源 ---------------- */
+.source-block {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #fbfcfe;
+  border: 1px solid #edf1f7;
+}
+.source-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.source-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--brand-text);
+}
+.source-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #b45309;
+}
+.source-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #059669;
+}
+.source-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+.source-card {
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid #e8edf5;
+}
+.source-card.is-uncited {
+  border-color: #ffe0b8;
+  background: #fffbf5;
+}
+.source-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.source-id {
+  margin-inline-end: 0;
+  flex-shrink: 0;
+  font-weight: 700;
+}
+.source-icon {
+  color: var(--brand-text-secondary);
+  flex-shrink: 0;
+}
+.source-file {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--brand-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.source-tags {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+.source-tags :deep(.ant-tag) {
+  margin-inline-end: 0;
+  font-size: 11.5px;
+  line-height: 18px;
+}
+.source-quote {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--brand-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  cursor: help;
+}
+.source-quote--empty {
+  cursor: default;
+  color: var(--brand-text-tertiary);
 }
 .kb-head {
   display: flex;

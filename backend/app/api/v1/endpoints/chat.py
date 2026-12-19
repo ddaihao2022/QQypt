@@ -23,7 +23,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, user_from_token
@@ -31,12 +32,15 @@ from app.core.config import settings
 from app.core.crypto import decrypt_secret
 from app.db.base import get_db
 from app.models.bot import Bot
+from app.models.chat import ConversationRead
 from app.models.event import BotEvent, MessageQuotaUsage
 from app.models.ops import SendLog
 from app.models.user import User
 from app.schemas.chat import (
     ChatMessageOut,
     ChatMessagesOut,
+    ChatReadIn,
+    ChatReadOut,
     ChatSendIn,
     ChatSendOut,
     ConversationOut,
@@ -130,6 +134,76 @@ async def _group_name(bot: Bot, group_openid: str) -> str:
     return name
 
 
+# ---------------------------------------------------------------- 已读游标
+
+
+def _inbound_cond(bot_id: int, scene: str, target: str) -> list:
+    """入站消息 + 指定会话的三件套过滤条件（线程、已读、引用共用一套）。"""
+    cond = [
+        BotEvent.bot_id == bot_id,
+        BotEvent.scene == scene,
+        BotEvent.event_type.in_(INBOUND_TYPES),
+    ]
+    if scene == "group":
+        cond.append(BotEvent.group_openid == target)
+    elif scene == "c2c":
+        cond.append(BotEvent.user_openid == target)
+    else:
+        cond.append(BotEvent.channel_id == target)
+    return cond
+
+
+async def _read_cursors(db: AsyncSession, bot_id: int) -> dict[tuple[str, str], int]:
+    rows = (
+        await db.execute(select(ConversationRead).where(ConversationRead.bot_id == bot_id))
+    ).scalars().all()
+    return {(r.scene, r.target): r.last_read_event_id for r in rows}
+
+
+async def _seed_read_cursors(
+    db: AsyncSession, bot_id: int, events: list[BotEvent]
+) -> dict[tuple[str, str], int]:
+    """第一次引入已读游标时，把这批历史消息标成「已读」。
+
+    不这么做的话，老会话一进页面就顶着「25」这种红点——那其实是总条数，
+    不是未读，用户只会以为红点坏了。以「第一次打开会话列表」为界，
+    这一刻之后进来的消息才算未读。
+
+    并发下两个请求可能同时判定「这个机器人还没有游标」，靠唯一约束
+    + ``ON CONFLICT DO NOTHING`` 让先到的赢，另一条静默跳过。
+    """
+    latest: dict[tuple[str, str], int] = {}
+    for e in events:
+        target = _target_of(e.scene, e.group_openid, e.user_openid, e.channel_id)
+        if not target:
+            continue
+        key = (e.scene, target)
+        if e.id > latest.get(key, 0):
+            latest[key] = e.id
+    if not latest:
+        return {}
+
+    now = datetime.utcnow()
+    stmt = pg_insert(ConversationRead).values(
+        [
+            {
+                "bot_id": bot_id,
+                "scene": scene,
+                "target": target,
+                "last_read_event_id": event_id,
+                "last_read_at": now,
+                "updated_at": now,
+            }
+            for (scene, target), event_id in latest.items()
+        ]
+    )
+    await db.execute(
+        stmt.on_conflict_do_nothing(index_elements=["bot_id", "scene", "target"])
+    )
+    await db.commit()
+    return latest
+
+
 # ---------------------------------------------------------------- 会话列表
 
 
@@ -148,6 +222,9 @@ async def list_conversations(
 
     名称取真实值而不再拿「第一个说话的人」当标题：
     群聊向 QQ 要 ``group_name``，单聊用对方昵称，都拿不到才回退 openid 前 8 位。
+
+    ``unread_count`` 是「还没读过的入站消息数」，不是入站总条数——
+    游标落在 ``conversation_reads``，前端打开会话时调 ``POST /chat/read`` 推进。
     """
     bot = await _owned_bot(bot_id, current_user, db)
     scenes = list(SCENES) if scene == "all" else [scene]
@@ -176,6 +253,10 @@ async def list_conversations(
 
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
 
+    cursors = await _read_cursors(db, bot_id)
+    if not cursors and events:
+        cursors = await _seed_read_cursors(db, bot_id, events)
+
     def bucket(item_scene: str, target: str) -> dict[str, Any]:
         key = (item_scene, target)
         item = buckets.get(key)
@@ -189,6 +270,7 @@ async def list_conversations(
                 "last_message": "",
                 "in_count": 0,
                 "out_count": 0,
+                "unread": 0,
             }
             buckets[key] = item
         return item
@@ -199,6 +281,9 @@ async def list_conversations(
             continue
         item = bucket(e.scene, target)
         item["in_count"] += 1
+        # 红点只算游标之后进来的：游标之前的都是读过的
+        if e.id > cursors.get((e.scene, target), 0):
+            item["unread"] += 1
         # 只记「谁的昵称」，用来给单聊当标题；群聊标题走真实群名
         if e.author_name and not item["nickname"]:
             item["nickname"] = e.author_name
@@ -248,11 +333,66 @@ async def list_conversations(
                 message_count=i["in_count"] + i["out_count"],
                 inbound_count=i["in_count"],
                 outbound_count=i["out_count"],
-                unread_count=i["in_count"],
+                unread_count=i["unread"],
             )
         )
 
     return ConversationList(scene=scene, items=out_items)
+
+
+# ---------------------------------------------------------------- 已读
+
+
+@router.post("/read", response_model=ChatReadOut)
+async def mark_conversation_read(
+    payload: ChatReadIn,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """把会话标记为已读：游标推到该会话当前最新一条入站消息。
+
+    游标由服务端自己取，前端不回传事件 id，好处是：
+    - 少一条「前端算错 id / 少传一条」的错路；
+    - 「打开会话」和「开着页面收到新消息」走同一条路径，不会因为前端慢一拍漏标。
+
+    只往前走（``GREATEST``）：多标签页并发时，晚到的旧请求不能把红点重新点亮。
+    """
+    await _owned_bot(payload.bot_id, current_user, db)
+
+    latest_id = (
+        await db.execute(
+            select(func.max(BotEvent.id)).where(
+                *_inbound_cond(payload.bot_id, payload.scene, payload.target)
+            )
+        )
+    ).scalar() or 0
+
+    now = datetime.utcnow()
+    stmt = pg_insert(ConversationRead).values(
+        bot_id=payload.bot_id,
+        scene=payload.scene,
+        target=payload.target,
+        last_read_event_id=latest_id,
+        last_read_at=now,
+        updated_at=now,
+    )
+    await db.execute(
+        stmt.on_conflict_do_update(
+            index_elements=["bot_id", "scene", "target"],
+            set_={
+                "last_read_event_id": func.greatest(
+                    ConversationRead.last_read_event_id, stmt.excluded.last_read_event_id
+                ),
+                "last_read_at": now,
+                "updated_at": now,
+            },
+        )
+    )
+    await db.commit()
+
+    return ChatReadOut(
+        scene=payload.scene, target=payload.target, last_read_event_id=latest_id
+    )
 
 
 @router.get("/stream")
@@ -375,14 +515,7 @@ async def list_messages(
             raise HTTPException(status_code=400, detail="before_at 不是合法时间")
 
     # 收：按场景匹配对应字段
-    ev_cond = [BotEvent.bot_id == bot_id, BotEvent.scene == scene,
-               BotEvent.event_type.in_(INBOUND_TYPES)]
-    if scene == "group":
-        ev_cond.append(BotEvent.group_openid == target)
-    elif scene == "c2c":
-        ev_cond.append(BotEvent.user_openid == target)
-    else:
-        ev_cond.append(BotEvent.channel_id == target)
+    ev_cond = _inbound_cond(bot_id, scene, target)
     if cutoff is not None:
         ev_cond.append(BotEvent.created_at < cutoff)
 
@@ -447,18 +580,7 @@ async def _latest_inbound_event(
     db: AsyncSession, bot_id: int, scene: str, target: str
 ) -> BotEvent | None:
     """该会话最近一条「用户发来的、带 msg_id」的消息——智能模式引用它。"""
-    cond = [
-        BotEvent.bot_id == bot_id,
-        BotEvent.scene == scene,
-        BotEvent.event_type.in_(INBOUND_TYPES),
-        BotEvent.msg_id.isnot(None),
-    ]
-    if scene == "group":
-        cond.append(BotEvent.group_openid == target)
-    elif scene == "c2c":
-        cond.append(BotEvent.user_openid == target)
-    else:
-        cond.append(BotEvent.channel_id == target)
+    cond = _inbound_cond(bot_id, scene, target) + [BotEvent.msg_id.isnot(None)]
 
     return (
         await db.execute(

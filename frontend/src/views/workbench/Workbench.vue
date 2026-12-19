@@ -365,6 +365,13 @@ onMounted(load)
   gap: 16px;
 }
 
+/* a-spin 会在内容外再包一层 .ant-spin-container，flex gap 传不进去，这里补上 */
+.workbench :deep(.ant-spin-container) {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
 /* ---------------- 顶部概览 ---------------- */
 .hero {
   position: relative;

@@ -93,9 +93,15 @@
           <component :is="collapsed ? MenuUnfoldOutlined : MenuFoldOutlined" />
         </button>
 
-        <div class="account">
-          <span class="badge">管理员</span>
-          <span class="account-name">{{ authStore.user?.username }}</span>
+        <div class="topbar-right">
+          <a class="help-link" href="/help/" target="_blank" rel="noopener" title="使用手册" aria-label="使用手册">
+            <QuestionCircleOutlined />
+            <span>使用手册</span>
+          </a>
+          <div class="account">
+            <span class="badge">管理员</span>
+            <span class="account-name">{{ authStore.user?.username }}</span>
+          </div>
         </div>
       </a-layout-header>
 
@@ -126,6 +132,7 @@ import {
   KeyOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  QuestionCircleOutlined,
   RobotOutlined,
   SafetyOutlined,
   SettingOutlined,
@@ -243,6 +250,31 @@ const go = (path) => router.push(path)
 .collapse-btn:hover {
   background: rgba(0, 0, 0, 0.045);
   color: var(--apple-text);
+}
+
+.topbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.help-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  color: var(--apple-text-secondary);
+  font-size: 13.5px;
+  line-height: 1;
+  text-decoration: none;
+  transition: background 0.2s var(--apple-ease), color 0.2s var(--apple-ease);
+}
+
+.help-link:hover {
+  background: rgba(0, 0, 0, 0.045);
+  color: var(--brand-blue);
 }
 
 .account {

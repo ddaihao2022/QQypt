@@ -67,27 +67,34 @@
           <span>QBot</span>
         </span>
 
-        <a-dropdown placement="bottomRight">
-          <button class="account">
-            <span class="avatar">{{ initial }}</span>
-            <span class="account-name">{{ authStore.user?.username }}</span>
-            <DownOutlined class="account-caret" />
-          </button>
-          <template #overlay>
-            <a-menu>
-              <a-menu-item disabled>
-                <span class="meta">{{ roleLabel }} · {{ authStore.user?.username }}</span>
-              </a-menu-item>
-              <a-menu-divider />
-              <a-menu-item v-if="authStore.isAdmin" @click="go('/admin')">
-                <SettingOutlined /> 管理后台
-              </a-menu-item>
-              <a-menu-item @click="handleLogout">
-                <LogoutOutlined /> 退出登录
-              </a-menu-item>
-            </a-menu>
-          </template>
-        </a-dropdown>
+        <div class="topbar-right">
+          <a class="help-link" href="/help/" target="_blank" rel="noopener" title="使用手册" aria-label="使用手册">
+            <QuestionCircleOutlined />
+            <span class="help-link-text">使用手册</span>
+          </a>
+
+          <a-dropdown placement="bottomRight">
+            <button class="account">
+              <span class="avatar">{{ initial }}</span>
+              <span class="account-name">{{ authStore.user?.username }}</span>
+              <DownOutlined class="account-caret" />
+            </button>
+            <template #overlay>
+              <a-menu>
+                <a-menu-item disabled>
+                  <span class="meta">{{ roleLabel }} · {{ authStore.user?.username }}</span>
+                </a-menu-item>
+                <a-menu-divider />
+                <a-menu-item v-if="authStore.isAdmin" @click="go('/admin')">
+                  <SettingOutlined /> 管理后台
+                </a-menu-item>
+                <a-menu-item @click="handleLogout">
+                  <LogoutOutlined /> 退出登录
+                </a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
+        </div>
       </a-layout-header>
 
       <a-layout-content class="stage">
@@ -112,6 +119,7 @@ import {
   MenuFoldOutlined,
   MenuOutlined,
   MenuUnfoldOutlined,
+  QuestionCircleOutlined,
   SettingOutlined,
 } from '@ant-design/icons-vue'
 
@@ -257,6 +265,31 @@ const handleLogout = () => {
   color: var(--brand-text);
 }
 
+.topbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.help-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  color: var(--apple-text-secondary);
+  font-size: 13.5px;
+  line-height: 1;
+  text-decoration: none;
+  transition: background 0.2s var(--apple-ease), color 0.2s var(--apple-ease);
+}
+
+.help-link:hover {
+  background: rgba(0, 0, 0, 0.045);
+  color: var(--brand-blue);
+}
+
 .collapse-btn,
 .account {
   border: none;
@@ -338,8 +371,14 @@ const handleLogout = () => {
     padding: 0 10px;
   }
 
-  .account-name {
+  .account-name,
+  .help-link-text {
     display: none;
+  }
+
+  .help-link {
+    padding: 0 8px;
+    font-size: 16px;
   }
 
   .account {

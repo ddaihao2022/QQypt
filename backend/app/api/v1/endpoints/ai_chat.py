@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
@@ -22,14 +23,16 @@ from fastapi import (
     status,
 )
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_current_user
 from app.db.base import get_db
 from app.models.ai_chat import (
+    AIAnswerFeedback,
     AICreditPack,
     AIKnowledgeChunk,
+    AIKnowledgeFAQ,
     AIKnowledgeFile,
     AIModel,
     AIUsageLog,
@@ -40,8 +43,11 @@ from app.models.bot import Bot
 from app.models.user import User
 from app.schemas.ai_chat import (
     AIAccountOut,
+    AIAnswerFeedbackIn,
+    AIAnswerFeedbackOut,
     AIBotConfigIn,
     AIBotConfigOut,
+    AIKnowledgeFileUpdateIn,
     AIModelOut,
     AIPackBuyIn,
     AIPackBuyOut,
@@ -57,6 +63,7 @@ from app.services import (
     knowledge_embedding,
     knowledge_extract,
     knowledge_index,
+    knowledge_rag,
 )
 
 logger = logging.getLogger(__name__)
@@ -129,7 +136,12 @@ async def save_bot_ai(
     if payload.enabled:
         has_model = (
             await db.execute(
-                select(AIModel.id).where(AIModel.enabled.is_(True)).limit(1)
+                select(AIModel.id)
+                .where(
+                    AIModel.enabled.is_(True),
+                    AIModel.kind.notin_(("embedding", "rerank")),
+                )
+                .limit(1)
             )
         ).scalar_one_or_none()
         if not has_model:
@@ -211,6 +223,9 @@ async def test_bot_ai_stream(
             async for kind, data in ai_gateway.stream_preview(db, bot, payload.text):
                 if kind == "delta":
                     yield _sse({"type": "delta", "text": data})
+                elif kind == "meta":
+                    # 结构化来源快照 + 命中/重排信息，先于 done 推给控制台
+                    yield _sse({"type": "meta", **(data or {})})
                 elif kind == "done":
                     tokens_in, tokens_out, full = data
                     yield _sse(
@@ -338,6 +353,10 @@ async def admin_ai_conversations(
                 "streamed": bool(r.streamed),
                 "ok": bool(r.ok),
                 "error": r.error or "",
+                "kb_mode": r.kb_mode or "off",
+                "kb_hit": bool(r.kb_hit),
+                "rerank_used": bool(r.rerank_used),
+                "citations": _citations_from_log(r.kb_citations),
                 "created_at": r.created_at,
             }
             for r in rows
@@ -377,6 +396,117 @@ def _store_chunks(db, bot_id: int, file_id: int, text: str) -> int:
     return len(chunks)
 
 
+def _content_hash(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+async def _ingest_file(
+    db: AsyncSession, bot_id: int, name: str, raw: bytes
+) -> dict:
+    """摄取单个文件：提取 → 指纹比对 → 新增或只替换这个文件的分块。
+
+    增量语义：
+    - 同一机器人下同名文件、内容指纹相同 → 直接跳过（不新建、不重建索引）；
+    - 同名但内容变了 → 更新原记录，只清掉这个文件的旧分块/FAQ 并重建它的分块；
+      其它文件的向量与索引原封不动，后续建索引只补新块（incremental）；
+    - 新文件名 → 新增文件与分块。
+    保留原文件的 enabled 状态：内容更新不等于用户想重新启用一份已停用资料。
+    """
+    text = knowledge_extract.extract(name, raw)
+    ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+    digest = _content_hash(text)
+    existing = (
+        await db.execute(
+            select(AIKnowledgeFile)
+            .where(
+                AIKnowledgeFile.bot_id == bot_id,
+                AIKnowledgeFile.filename == name,
+            )
+            .order_by(AIKnowledgeFile.id.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    if existing is not None:
+        same_content = existing.content_hash == digest or (
+            not existing.content_hash and (existing.content or "") == text
+        )
+        if same_content:
+            if not existing.content_hash:
+                existing.content_hash = digest
+            if existing.updated_at is None:
+                existing.updated_at = existing.created_at
+            await db.flush()
+            return {
+                "ok": True,
+                "id": existing.id,
+                "filename": existing.filename,
+                "size_bytes": int(existing.size_bytes or 0),
+                "chars": int(existing.chars or 0),
+                "enabled": bool(existing.enabled),
+                "unchanged": True,
+                "updated": False,
+                "chunks_added": 0,
+            }
+
+        # 内容变了：只替换本文件的分块与 FAQ；其它文件及其向量完全不动
+        await db.execute(
+            delete(AIKnowledgeFAQ).where(AIKnowledgeFAQ.file_id == existing.id)
+        )
+        await db.execute(
+            delete(AIKnowledgeChunk).where(AIKnowledgeChunk.file_id == existing.id)
+        )
+        existing.ext = ext[:16]
+        existing.size_bytes = len(raw)
+        existing.chars = len(text)
+        existing.content = text
+        existing.content_hash = digest
+        existing.updated_at = datetime.utcnow()
+        await db.flush()
+        added = _store_chunks(db, bot_id, existing.id, text)
+        await db.flush()
+        return {
+            "ok": True,
+            "id": existing.id,
+            "filename": existing.filename,
+            "size_bytes": int(existing.size_bytes or 0),
+            "chars": int(existing.chars or 0),
+            "enabled": bool(existing.enabled),
+            "unchanged": False,
+            "updated": True,
+            "chunks_added": added,
+        }
+
+    now = datetime.utcnow()
+    row = AIKnowledgeFile(
+        bot_id=bot_id,
+        filename=name,
+        ext=ext[:16],
+        size_bytes=len(raw),
+        chars=len(text),
+        content=text,
+        content_hash=digest,
+        enabled=True,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(row)
+    await db.flush()          # 先拿到 id，切块要引用它
+    added = _store_chunks(db, bot_id, row.id, text)
+    await db.flush()
+    return {
+        "ok": True,
+        "id": row.id,
+        "filename": row.filename,
+        "size_bytes": int(row.size_bytes or 0),
+        "chars": int(row.chars or 0),
+        "enabled": True,
+        "unchanged": False,
+        "updated": False,
+        "chunks_added": added,
+    }
+
+
 @router.get("/bots/{bot_id}/ai/knowledge", summary="知识库文件列表")
 async def list_knowledge(
     bot_id: int,
@@ -392,6 +522,41 @@ async def list_knowledge(
             .order_by(AIKnowledgeFile.id.desc())
         )
     ).scalars().all()
+    # 文件级索引进度用 GROUP BY 一次查完，避免每行再查一次（N+1）
+    chunk_counts = {
+        int(fid): int(n or 0)
+        for fid, n in (
+            await db.execute(
+                select(AIKnowledgeChunk.file_id, func.count(AIKnowledgeChunk.id))
+                .where(AIKnowledgeChunk.bot_id == bot.id)
+                .group_by(AIKnowledgeChunk.file_id)
+            )
+        ).all()
+    }
+    emb_model = await ai_gateway.load_embedding_model(db)
+    indexed_stmt = select(
+        AIKnowledgeChunk.file_id, func.count(AIKnowledgeChunk.id)
+    ).where(AIKnowledgeChunk.bot_id == bot.id)
+    if emb_model is not None:
+        indexed_stmt = indexed_stmt.where(AIKnowledgeChunk.embedding.is_not(None))
+    else:
+        indexed_stmt = indexed_stmt.where(AIKnowledgeChunk.indexed_at.is_not(None))
+    indexed_counts = {
+        int(fid): int(n or 0)
+        for fid, n in (
+            await db.execute(indexed_stmt.group_by(AIKnowledgeChunk.file_id))
+        ).all()
+    }
+    faq_counts = {
+        int(fid): int(n or 0)
+        for fid, n in (
+            await db.execute(
+                select(AIKnowledgeFAQ.file_id, func.count(AIKnowledgeFAQ.id))
+                .where(AIKnowledgeFAQ.bot_id == bot.id)
+                .group_by(AIKnowledgeFAQ.file_id)
+            )
+        ).all()
+    }
     return {
         "items": [
             {
@@ -401,10 +566,19 @@ async def list_knowledge(
                 "size_bytes": int(r.size_bytes or 0),
                 "chars": int(r.chars or 0),
                 "created_at": r.created_at,
+                "updated_at": r.updated_at or r.created_at,
+                "enabled": bool(r.enabled),
+                "chunks": chunk_counts.get(int(r.id), 0),
+                "indexed_chunks": indexed_counts.get(int(r.id), 0),
+                "faq_count": faq_counts.get(int(r.id), 0),
             }
             for r in rows
         ],
-        "total_chars": sum(int(r.chars or 0) for r in rows),
+        # total_chars 只算启用文件：这是实际进入提示词/检索口径的字数
+        "total_chars": sum(int(r.chars or 0) for r in rows if r.enabled),
+        "all_chars": sum(int(r.chars or 0) for r in rows),
+        "enabled_count": sum(1 for r in rows if r.enabled),
+        "total_count": len(rows),
     }
 
 
@@ -426,37 +600,21 @@ async def upload_knowledge(
     name = Path(file.filename or "未命名").name[:200]
 
     try:
-        text = knowledge_extract.extract(name, raw)
+        result = await _ingest_file(db, bot.id, name, raw)
     except knowledge_extract.ExtractError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
-
-    ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
-    row = AIKnowledgeFile(
-        bot_id=bot.id,
-        filename=name,
-        ext=ext[:16],
-        size_bytes=len(raw),
-        chars=len(text),
-        content=text,
-    )
-    db.add(row)
-    await db.flush()          # 先拿到 id，切块要引用它
-    _store_chunks(db, bot.id, row.id, text)
     await db.commit()
-    await db.refresh(row)
 
     logger.info(
-        "机器人 %s 上传知识库文件 %s（%s 字）", bot.id, name, len(text)
+        "机器人 %s 上传知识库文件 %s（%s 字，%s）",
+        bot.id,
+        name,
+        result["chars"],
+        "内容未变，跳过" if result["unchanged"] else "已更新" if result["updated"] else "新增",
     )
-    return {
-        "ok": True,
-        "id": row.id,
-        "filename": row.filename,
-        "size_bytes": row.size_bytes,
-        "chars": row.chars,
-    }
+    return result
 
 
 @router.post("/bots/{bot_id}/ai/knowledge/batch", summary="批量上传知识库文件")
@@ -473,40 +631,23 @@ async def upload_knowledge_batch(
     """
     bot = await _owned_bot(bot_id, user, db)
 
-    results = []
+    results: list[dict] = []
     ok_count = 0
-    pending: list[tuple[AIKnowledgeFile, str]] = []
+    unchanged_count = 0
+    updated_count = 0
 
     for item in files[:100]:  # 防一次传几千个把内存打满
         name = Path(item.filename or "未命名").name[:200]
         raw = await item.read()
         try:
-            text = knowledge_extract.extract(name, raw)
+            result = await _ingest_file(db, bot.id, name, raw)
         except knowledge_extract.ExtractError as exc:
             results.append({"filename": name, "ok": False, "error": str(exc)})
             continue
-
-        ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
-        row = AIKnowledgeFile(
-            bot_id=bot.id,
-            filename=name,
-            ext=ext[:16],
-            size_bytes=len(raw),
-            chars=len(text),
-            content=text,
-        )
-        db.add(row)
-        pending.append((row, text))
         ok_count += 1
-        results.append(
-            {"filename": name, "ok": True, "chars": len(text), "size_bytes": len(raw)}
-        )
-
-    # 一次性 flush 拿到所有 id，再统一切块（每个文件单独 flush 会多出 N 次往返）
-    if pending:
-        await db.flush()
-        for row, text in pending:
-            _store_chunks(db, bot.id, row.id, text)
+        unchanged_count += 1 if result.get("unchanged") else 0
+        updated_count += 1 if result.get("updated") else 0
+        results.append(result)
 
     await db.commit()
     logger.info("机器人 %s 批量上传 %s 个文件，成功 %s", bot.id, len(results), ok_count)
@@ -514,7 +655,71 @@ async def upload_knowledge_batch(
         "ok": ok_count > 0,
         "ok_count": ok_count,
         "fail_count": len(results) - ok_count,
+        "unchanged_count": unchanged_count,
+        "updated_count": updated_count,
         "results": results,
+    }
+
+
+@router.post("/bots/{bot_id}/ai/knowledge/faq", summary="自动生成 FAQ（一批，增量）")
+async def generate_knowledge_faq(
+    bot_id: int,
+    limit: int = Query(3, ge=1, le=8, description="本次处理几个分块"),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """让对话模型按分块生成用户可能直接提问的 FAQ。
+
+    只处理还没生成过 FAQ 的启用分块（``faq_indexed_at IS NULL``），成功与失败都会
+    标记该块，避免一块坏数据卡死整批；新上传/内容更新的文件会自动成为待处理项，
+    其它文件的 FAQ 原样保留，因此是增量生成而不是每次全量重建。
+    """
+    bot = await _owned_bot(bot_id, user, db)
+    model = await ai_gateway.load_model(db, None)
+    if model is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="平台上没有启用的对话模型，无法自动生成 FAQ",
+        )
+    from app.services import knowledge_faq
+
+    result = await knowledge_faq.build_faq_batch(db, bot.id, model, limit)
+    result["ok"] = True
+    return result
+
+
+@router.get("/bots/{bot_id}/ai/knowledge/faqs", summary="查看自动生成的 FAQ")
+async def list_knowledge_faqs(
+    bot_id: int,
+    file_id: int | None = Query(None, description="只看某个文件"),
+    limit: int = Query(100, ge=1, le=500),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    bot = await _owned_bot(bot_id, user, db)
+    stmt = (
+        select(AIKnowledgeFAQ, AIKnowledgeFile.filename)
+        .join(AIKnowledgeFile, AIKnowledgeFile.id == AIKnowledgeFAQ.file_id)
+        .where(AIKnowledgeFAQ.bot_id == bot.id)
+    )
+    if file_id is not None:
+        stmt = stmt.where(AIKnowledgeFAQ.file_id == file_id)
+    rows = (
+        await db.execute(stmt.order_by(AIKnowledgeFAQ.id.desc()).limit(limit))
+    ).all()
+    return {
+        "items": [
+            {
+                "id": faq.id,
+                "file_id": faq.file_id,
+                "filename": filename,
+                "question": faq.question,
+                "answer": faq.answer,
+                "source_chunk_id": faq.source_chunk_id,
+                "created_at": faq.created_at,
+            }
+            for faq, filename in rows
+        ]
     }
 
 
@@ -576,6 +781,39 @@ async def reset_knowledge_index(
     bot = await _owned_bot(bot_id, user, db)
     n = await knowledge_index.reset_index(db, bot.id)
     return {"ok": True, "reset": n}
+
+
+@router.patch("/bots/{bot_id}/ai/knowledge/{file_id}", summary="启用或停用知识库文件")
+async def update_knowledge_file(
+    bot_id: int,
+    file_id: int,
+    payload: AIKnowledgeFileUpdateIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """文件级启停（撤回/恢复）。
+
+    停用是立即生效的软撤回：不改动/不清空分块、向量和 FAQ，下一次问答的所有召回
+    与全量注入都会过滤掉它；重新启用后原有索引立刻恢复，无需再花成本重建。
+    需要彻底删除请用 DELETE（级联清理分块与 FAQ）。
+    """
+    bot = await _owned_bot(bot_id, user, db)
+    row = await db.get(AIKnowledgeFile, file_id)
+    if row is None or row.bot_id != bot.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在"
+        )
+    row.enabled = bool(payload.enabled)
+    row.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(row)
+    return {
+        "ok": True,
+        "id": row.id,
+        "filename": row.filename,
+        "enabled": bool(row.enabled),
+        "updated_at": row.updated_at,
+    }
 
 
 @router.delete("/bots/{bot_id}/ai/knowledge/{file_id}", summary="删除知识库文件")
@@ -673,7 +911,10 @@ async def list_models(
     rows = (
         await db.execute(
             select(AIModel)
-            .where(AIModel.enabled.is_(True))
+            .where(
+                AIModel.enabled.is_(True),
+                AIModel.kind.notin_(("embedding", "rerank")),
+            )
             .order_by(AIModel.sort_order.asc(), AIModel.id.asc())
         )
     ).scalars().all()
@@ -825,6 +1066,50 @@ async def buy_pack(
     )
 
 
+def _citations_from_log(raw: str | None) -> list[dict]:
+    """把日志里的来源快照 JSON 解析成列表；老日志/坏数据安全降级为 []。"""
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _feedback_brief(fb: AIAnswerFeedback | None) -> AIAnswerFeedbackOut | None:
+    if fb is None:
+        return None
+    return AIAnswerFeedbackOut(
+        label=fb.label, note=fb.note, updated_at=fb.updated_at or fb.created_at
+    )
+
+
+def _usage_out(row: AIUsageLog, fb: AIAnswerFeedback | None = None) -> AIUsageLogOut:
+    return AIUsageLogOut(
+        id=row.id,
+        bot_id=row.bot_id,
+        scene=row.scene,
+        model_code=row.model_code,
+        tokens_in=int(row.tokens_in or 0),
+        tokens_out=int(row.tokens_out or 0),
+        cost_tokens=int(row.cost_tokens or 0),
+        latency_ms=row.latency_ms,
+        ok=bool(row.ok),
+        error=row.error,
+        created_at=row.created_at,
+        question=row.question or "",
+        answer=row.answer or "",
+        kb_mode=row.kb_mode or "off",
+        kb_hit=bool(row.kb_hit),
+        kb_chunks=int(row.kb_chunks or 0),
+        rerank_used=bool(row.rerank_used),
+        retrieval_ms=row.retrieval_ms,
+        citations=_citations_from_log(row.kb_citations),
+        feedback=_feedback_brief(fb),
+    )
+
+
 @router.get("/ai/logs", response_model=list[AIUsageLogOut], summary="调用明细")
 async def list_logs(
     bot_id: int | None = Query(None, description="只看某台机器人"),
@@ -833,12 +1118,86 @@ async def list_logs(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(AIUsageLog).where(AIUsageLog.user_id == user.id)
+    stmt = (
+        select(AIUsageLog, AIAnswerFeedback)
+        .outerjoin(AIAnswerFeedback, AIAnswerFeedback.log_id == AIUsageLog.id)
+        .where(AIUsageLog.user_id == user.id)
+    )
     if bot_id is not None:
         stmt = stmt.where(AIUsageLog.bot_id == bot_id)
     rows = (
         await db.execute(
             stmt.order_by(AIUsageLog.id.desc()).offset(skip).limit(limit)
         )
-    ).scalars().all()
-    return [AIUsageLogOut.model_validate(r) for r in rows]
+    ).all()
+    return [_usage_out(log, fb) for log, fb in rows]
+
+
+@router.get("/ai/reports/knowledge", summary="知识库质量与 token 成本报表")
+async def get_knowledge_report(
+    bot_id: int | None = Query(None, description="只看某台机器人"),
+    days: int = Query(30, ge=1, le=180, description="最近多少天（UTC 自然日回溯）"),
+    recent_limit: int = Query(20, ge=0, le=100, description="最近问答标注列表条数"),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """命中率、人工标注准确率、单次问答折合 token 成本。
+
+    - 命中率分母是「走混合检索的大知识库问答」：模式 retrieval / fallback_full / miss；
+      分子是 retrieval 命中。小库全量注入不算检索命中，单独有 full_injection_calls。
+    - 准确率只基于用户/机主在报表里标了「正确/错误」的成功问答；没有标注就是 null，
+      不用模型自评冒充。label_coverage 告诉你标注了多少，避免小样本误读。
+    - 单次成本 = 折合 token（输入 + 输出×权重）÷ 成功问答数，原始输入/输出 token
+      同时给出，便于换模型后对比。
+    """
+    if bot_id is not None:
+        await _owned_bot(bot_id, user, db)
+    from app.services import knowledge_analytics
+
+    return await knowledge_analytics.build_report(
+        db,
+        user.id,
+        bot_id=bot_id,
+        days=days,
+        recent_limit=recent_limit,
+    )
+
+
+@router.post(
+    "/ai/logs/{log_id}/feedback",
+    response_model=AIAnswerFeedbackOut,
+    summary="标注问答是否正确",
+)
+async def set_answer_feedback(
+    log_id: int,
+    payload: AIAnswerFeedbackIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """机主对一条自己的 AI 问答标「正确/错误」，用于准确率报表；重复标注覆盖。"""
+    from app.services import knowledge_analytics
+
+    try:
+        fb = await knowledge_analytics.upsert_feedback(
+            db, user.id, log_id, payload.label, payload.note
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="调用记录不存在"
+        ) from exc
+    await db.commit()
+    await db.refresh(fb)
+    return _feedback_brief(fb)
+
+
+@router.delete("/ai/logs/{log_id}/feedback", summary="清除问答正确性标注")
+async def clear_answer_feedback(
+    log_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services import knowledge_analytics
+
+    cleared = await knowledge_analytics.delete_feedback(db, user.id, log_id)
+    await db.commit()
+    return {"ok": True, "cleared": bool(cleared)}

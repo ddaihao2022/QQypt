@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -62,6 +62,13 @@ class AITestOut(BaseModel):
     latency_ms: int = 0
     #: 实际拼出来的系统提示词，方便用户看清「人设 + 知识」是怎么组合的
     system_prompt: str = ""
+    #: 答案引用的来源快照（文件、段落、短摘录、是否在正文中标注）
+    citations: list[dict] = Field(default_factory=list)
+    #: 本次试跑的知识策略与命中情况（off/full/retrieval/fallback_full/miss）
+    kb_mode: str = "off"
+    kb_hit: bool = False
+    rerank_used: bool = False
+    retrieval_ms: int = 0
 
 
 class AIModelOut(BaseModel):
@@ -116,6 +123,12 @@ class AIPackBuyOut(BaseModel):
     message: str = ""
 
 
+class AIAnswerFeedbackOut(BaseModel):
+    label: str
+    note: Optional[str] = None
+    updated_at: Optional[datetime] = None
+
+
 class AIUsageLogOut(BaseModel):
     id: int
     bot_id: int
@@ -128,5 +141,28 @@ class AIUsageLogOut(BaseModel):
     ok: bool
     error: Optional[str] = None
     created_at: datetime
+    #: 以下为知识库可观测字段；老日志按 off / 0 兼容
+    question: str = ""
+    answer: str = ""
+    kb_mode: str = "off"
+    kb_hit: bool = False
+    kb_chunks: int = 0
+    rerank_used: bool = False
+    retrieval_ms: Optional[int] = None
+    citations: list[dict] = Field(default_factory=list)
+    feedback: Optional[AIAnswerFeedbackOut] = None
 
     model_config = {"from_attributes": True}
+
+
+class AIAnswerFeedbackIn(BaseModel):
+    """人工正确性标注：正确/错误，可附一句原因。"""
+
+    label: Literal["correct", "incorrect"]
+    note: Optional[str] = Field(None, max_length=500)
+
+
+class AIKnowledgeFileUpdateIn(BaseModel):
+    """文件级启停；停用后立即不再参与任何召回，重新启用恢复原有索引。"""
+
+    enabled: bool

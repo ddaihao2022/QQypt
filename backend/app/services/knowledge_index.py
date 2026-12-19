@@ -16,12 +16,17 @@ import logging
 import re
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.crypto import decrypt_secret
-from app.models.ai_chat import AIKnowledgeChunk, AIModel
+from app.models.ai_chat import (
+    AIKnowledgeChunk,
+    AIKnowledgeFAQ,
+    AIKnowledgeFile,
+    AIModel,
+)
 from app.services import knowledge_rag
 
 logger = logging.getLogger(__name__)
@@ -109,9 +114,11 @@ async def build_batch(
     rows = (
         await session.execute(
             select(AIKnowledgeChunk)
+            .join(AIKnowledgeFile, AIKnowledgeFile.id == AIKnowledgeChunk.file_id)
             .where(
                 AIKnowledgeChunk.bot_id == bot_id,
                 AIKnowledgeChunk.indexed_at.is_(None),
+                AIKnowledgeFile.enabled.is_(True),
             )
             .order_by(AIKnowledgeChunk.id.asc())
             .limit(max(1, limit))
@@ -141,9 +148,11 @@ async def build_batch(
     remaining = (
         await session.execute(
             select(AIKnowledgeChunk.id)
+            .join(AIKnowledgeFile, AIKnowledgeFile.id == AIKnowledgeChunk.file_id)
             .where(
                 AIKnowledgeChunk.bot_id == bot_id,
                 AIKnowledgeChunk.indexed_at.is_(None),
+                AIKnowledgeFile.enabled.is_(True),
             )
             .limit(1)
         )
@@ -159,28 +168,144 @@ async def build_batch(
 
 
 async def reset_index(session: AsyncSession, bot_id: int) -> int:
-    """清空这台机器人的索引（重跑用）。"""
+    """清空这台机器人的向量/标签/FAQ 索引（重建用）。
+
+    关键词 tokens 也回到原文重新分词，避免旧 AI 标签残留叠加；
+    FAQ 及其进度一起清掉，重建时才会重新生成，不会拿旧 FAQ 冒充新索引。
+    """
     rows = (
         await session.execute(
             select(AIKnowledgeChunk).where(AIKnowledgeChunk.bot_id == bot_id)
         )
     ).scalars().all()
     for chunk in rows:
+        chunk.tokens = knowledge_rag.tokens_to_str(chunk.text or "")
         chunk.ai_index = None
+        chunk.embedding = None
+        chunk.embedding_dim = None
         chunk.indexed_at = None
+        chunk.faq_indexed_at = None
+    await session.execute(
+        delete(AIKnowledgeFAQ).where(AIKnowledgeFAQ.bot_id == bot_id)
+    )
     await session.commit()
     return len(rows)
 
 
 async def index_stats(session: AsyncSession, bot_id: int) -> dict:
-    """已建索引的块数 / 总数，前端下拉框旁边显示用。"""
-    rows = (
-        await session.execute(
-            select(AIKnowledgeChunk.indexed_at).where(
-                AIKnowledgeChunk.bot_id == bot_id
+    """知识库索引状态 + 容量评估，供前端进度条与规模化阈值提醒使用。
+
+    ``total`` / ``indexed`` 只统计启用的文件（停用文件不参与检索，也不该让进度条卡住）：
+    - 配置了 embedding 模型 → 当前模式 hybrid，已建数按「有向量」的启用分块算；
+    - 没配 embedding 模型 → 当前模式 keyword，已建数按「打过 AI 标签」的启用分块算。
+    FAQ 是独立增量进度：faq_total / faq_done / faq_pending，按启用文件的 FAQ 计数。
+    """
+    from app.services import ai_gateway, knowledge_rerank, knowledge_scale
+
+    def _active_chunks():
+        return (
+            select(func.count(AIKnowledgeChunk.id))
+            .join(AIKnowledgeFile, AIKnowledgeFile.id == AIKnowledgeChunk.file_id)
+            .where(
+                AIKnowledgeChunk.bot_id == bot_id,
+                AIKnowledgeFile.enabled.is_(True),
             )
         )
-    ).all()
-    total = len(rows)
-    indexed = sum(1 for r in rows if r[0] is not None)
-    return {"total": total, "indexed": indexed}
+
+    active_chunks = int((await session.execute(_active_chunks())).scalar() or 0)
+    all_chunks = int(
+        (
+            await session.execute(
+                select(func.count(AIKnowledgeChunk.id)).where(
+                    AIKnowledgeChunk.bot_id == bot_id
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    vector_chunks = int(
+        (
+            await session.execute(
+                _active_chunks().where(AIKnowledgeChunk.embedding.is_not(None))
+            )
+        ).scalar()
+        or 0
+    )
+    keyword_indexed = int(
+        (
+            await session.execute(
+                _active_chunks().where(AIKnowledgeChunk.indexed_at.is_not(None))
+            )
+        ).scalar()
+        or 0
+    )
+    faq_pending = int(
+        (
+            await session.execute(
+                _active_chunks().where(AIKnowledgeChunk.faq_indexed_at.is_(None))
+            )
+        ).scalar()
+        or 0
+    )
+    faq_total = int(
+        (
+            await session.execute(
+                select(func.count(AIKnowledgeFAQ.id))
+                .join(AIKnowledgeFile, AIKnowledgeFile.id == AIKnowledgeFAQ.file_id)
+                .where(
+                    AIKnowledgeFAQ.bot_id == bot_id,
+                    AIKnowledgeFile.enabled.is_(True),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    files_total = int(
+        (
+            await session.execute(
+                select(func.count(AIKnowledgeFile.id)).where(
+                    AIKnowledgeFile.bot_id == bot_id
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    files_enabled = int(
+        (
+            await session.execute(
+                select(func.count(AIKnowledgeFile.id)).where(
+                    AIKnowledgeFile.bot_id == bot_id,
+                    AIKnowledgeFile.enabled.is_(True),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+
+    emb_model = await ai_gateway.load_embedding_model(session)
+    chat_model = await ai_gateway.load_model(session, None)
+    rerank_model = await knowledge_rerank.load_rerank_model(session)
+    hybrid = emb_model is not None
+    indexed = vector_chunks if hybrid else keyword_indexed
+    faq_done = max(0, active_chunks - faq_pending)
+    return {
+        # 兼容旧前端/旧测试的总数与已建数（只算启用文件）
+        "total": active_chunks,
+        "indexed": indexed,
+        # 明细分块与索引进度
+        "active_chunks": active_chunks,
+        "all_chunks": all_chunks,
+        "vector_chunks": vector_chunks,
+        "faq_total": faq_total,
+        "faq_done": faq_done,
+        "faq_pending": faq_pending,
+        # 当前/可用策略
+        "mode": "hybrid" if hybrid else "keyword",
+        "rerank_available": rerank_model is not None,
+        "faq_enabled": chat_model is not None,
+        # 文件口径
+        "files_total": files_total,
+        "files_enabled": files_enabled,
+        # 规模化：达到阈值才迁 pgvector
+        "scale": knowledge_scale.assess_scale(active_chunks),
+    }

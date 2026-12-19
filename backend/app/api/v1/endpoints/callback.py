@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 
 from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import JSONResponse
@@ -133,14 +134,22 @@ async def _handle(request: Request, background: BackgroundTasks, appid: str) -> 
             bot = (
                 await session.execute(select(Bot).where(Bot.bot_appid == appid))
             ).scalar_one_or_none()
-        if bot is None:
-            return JSONResponse({"detail": "unknown appid"}, status_code=404)
+            if bot is None:
+                return JSONResponse({"detail": "unknown appid"}, status_code=404)
 
-        try:
-            signer = Ed25519Signer(decrypt_secret(bot.bot_secret))
-        except ValueError as exc:
-            logger.error("回调校验失败（appid=%s）：%s", appid, exc)
-            return JSONResponse({"detail": str(exc)}, status_code=500)
+            try:
+                signer = Ed25519Signer(decrypt_secret(bot.bot_secret))
+            except ValueError as exc:
+                logger.error("回调校验失败（appid=%s）：%s", appid, exc)
+                return JSONResponse({"detail": str(exc)}, status_code=500)
+
+            # QQ 保存回调地址时发 op=13，能完成签名应答就代表回调地址已打通。
+            # callback_verified 必须在这里置真：只靠后续真实消息事件的话，
+            # 用户不主动发消息就永远显示「回调未验证」。
+            if not bot.callback_verified:
+                bot.callback_verified = True
+                bot.callback_verified_at = datetime.utcnow()
+                await session.commit()
 
         return JSONResponse(signer.sign_callback_auth(plain_token, event_ts))
 

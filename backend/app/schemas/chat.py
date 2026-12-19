@@ -51,6 +51,19 @@ class ChatMessagesOut(BaseModel):
     next_before_at: Optional[str] = Field(None, description="继续往前翻时传给 before_at")
 
 
+class ChatReadIn(BaseModel):
+    bot_id: int
+    scene: str = Field("group", pattern="^(group|c2c|channel)$")
+    target: str = Field(..., min_length=1)
+
+
+class ChatReadOut(BaseModel):
+    scene: str
+    target: str
+    #: 服务端自己取的最新入站事件 id（前端不用回传，少一个算错的坑）
+    last_read_event_id: int = 0
+
+
 class ChatSendIn(BaseModel):
     bot_id: int
     scene: str = Field("group", pattern="^(group|c2c)$")

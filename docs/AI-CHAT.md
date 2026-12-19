@@ -232,3 +232,32 @@ python tests/ai_chat_live_test.py   # 13 项：打真实上游，会花掉几百
 
 两者可以共存：内置开了就优先，插件留在市场里给进阶用户。
 新用户引导默认走内置，别让他们先去折腾 Key。
+
+## 十、知识库增强（2026-12-19）
+
+内置对话的知识库已从「向量有结果就直接用、无结果才退回关键词」升级为：
+
+- **混合检索**：向量路与关键词路各自召回，RRF（k=60）融合；自动生成的 FAQ 作为额外关键词路。
+  配置 `ai_models.kind='rerank'` 的交叉编码器后对 RRF 候选池精排，失败/未配置时平滑保留 RRF 顺序；
+- **摄取增强**：xlsx/docx/csv 输出保留表头与列对齐的 Markdown 表格、表格感知切块（重复表头）；
+  LLM 按块自动生成 FAQ，成功失败都记进度，支持增量；同名同内容上传幂等，内容变化只重建该文件；
+- **质量可观测**：调用日志记录 `kb_mode/kb_hit/kb_chunks/kb_citations/rerank_used/retrieval_ms`；
+  机主可在质量报表里标「正确/错误」，报表给出检索命中率、人工标注准确率与单次成功问答折合 token；
+- **产品化**：知识库文件支持逐文件启停（停用立即不参与全量/关键词/向量/FAQ，重新启用不用重建）；
+  答案在句末用 `[S1]` 并在文末附「参考资料：[S1] 文件（第 N 段）」；服务端把来源快照写入调用日志；
+- **规模化**：继续用 JSON 向量 + 内存余弦；启用分块达到 20,000 预警、30,000 必须迁 pgvector，
+  不提前引入扩展复杂度。阈值在 `KB_PGVECTOR_WARN_CHUNKS / KB_PGVECTOR_MIGRATE_CHUNKS` 可配。
+
+完整口径、接口、报表字段、rerank 配置示例与 pgvector 迁移 runbook 见
+[docs/KNOWLEDGE-RAG.md](KNOWLEDGE-RAG.md)。新增回归：
+
+```bash
+cd backend
+python tests/ai_hybrid_rag_test.py       # RRF/rerank/引用/撤回/增量/阈值/报表端点
+python tests/ai_ingest_test.py           # 表格保留 + FAQ 自动生成
+python tests/ai_quality_report_test.py   # 命中率/准确率/成本口径
+```
+
+新增/变更接口：`PATCH /bots/{id}/ai/knowledge/{file_id}`、`POST /bots/{id}/ai/knowledge/faq`、
+`GET /bots/{id}/ai/knowledge/faqs`、`GET /ai/reports/knowledge`、
+`POST|DELETE /ai/logs/{log_id}/feedback`；试跑响应新增 `citations` 等知识元数据。

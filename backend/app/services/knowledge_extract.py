@@ -2,10 +2,16 @@
 
 只做「提取文字」这一件事，不做 OCR、不做分块、不做向量化 ——
 知识库是拼进 system prompt 的，超过上下文长度反而会让模型抓不住重点。
+
+xlsx / docx / csv 里的表格统一转成 Markdown 管道表格：
+首行是表头，列数按整张表的最宽行补齐，中间和末尾的空单元格都保留，
+这样模型看到的仍是「哪一列对应哪个字段」，不会因为空格被吃掉而串列。
 """
 from __future__ import annotations
 
+import csv
 import io
+import re
 
 #: 单文件上限
 MAX_BYTES = 5 * 1024 * 1024
@@ -60,6 +66,78 @@ def _from_pdf(data: bytes) -> str:
     return "\n".join(parts)
 
 
+def _cell_text(value: object) -> str:
+    """把一个单元格转成能安全放进 Markdown 表格的文本。
+
+    空单元格返回空串（调用方负责保留占位）；竖线转义、单元格内换行转 ``<br>``，
+    避免一个带竖线或换行的值把整张表的列冲乱。
+    """
+    if value is None:
+        return ""
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    text = text.replace("|", "\\|")
+    return re.sub(r"[ \t]*\n\s*", "<br>", text)
+
+
+def _markdown_table(rows: list[list[object]] | tuple | None) -> str:
+    """把二维数据渲染成 Markdown 管道表格。
+
+    - 第一行非空记录当表头，下面紧跟 ``| --- | ... |`` 分隔行；
+    - 全空行跳过（不生成空记录），但一行里局部的空单元格保留成占位；
+    - 列宽取所有行里最右侧非空单元格的位置，短行在右侧补空列，长行截掉
+      末尾多余的纯空列 —— 每一行的竖线数量一致，列与列不会错位。
+    """
+    cleaned: list[list[str]] = []
+    for row in rows or []:
+        cells = [_cell_text(c) for c in row]
+        if any(cells):
+            cleaned.append(cells)
+    if not cleaned:
+        return ""
+
+    width = 0
+    for row in cleaned:
+        for i in range(len(row) - 1, -1, -1):
+            if row[i]:
+                width = max(width, i + 1)
+                break
+    if width <= 0:
+        return ""
+
+    normalized = [(row[:width] + [""] * width)[:width] for row in cleaned]
+    header = normalized[0]
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(["---"] * width) + " |",
+    ]
+    for row in normalized[1:]:
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def _from_csv(data: bytes) -> str:
+    """CSV → Markdown 表格。支持 UTF-8/GBK、带引号的逗号与单元格内换行。"""
+    text = _decode(data).lstrip("\ufeff")
+    if not text.strip():
+        return ""
+
+    delimiter = ","
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
+        delimiter = dialect.delimiter or ","
+    except csv.Error:
+        # 只有一列 / 样本太短时嗅探会失败，按最常见的逗号处理
+        pass
+    try:
+        rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
+    except csv.Error:
+        # 极端坏数据（引号永远不闭合等）不抛错，退回纯文本让用户至少能看到内容
+        return text
+    return _markdown_table(rows)
+
+
 def _from_docx(data: bytes) -> str:
     try:
         import docx
@@ -67,13 +145,36 @@ def _from_docx(data: bytes) -> str:
         raise ExtractError("服务端缺少 Word 解析组件，请转成 txt 后上传") from exc
 
     document = docx.Document(io.BytesIO(data))
-    parts = [p.text for p in document.paragraphs if p.text.strip()]
-    # 表格里的文字同样有用，按「列 | 列」压平
-    for table in document.tables:
-        for row in table.rows:
-            cells = [c.text.strip() for c in row.cells if c.text.strip()]
-            if cells:
-                parts.append(" | ".join(cells))
+    from docx.oxml.ns import qn
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    parts: list[str] = []
+    # 按正文真实顺序遍历段落和表格；以前的实现先输出全部段落再输出表格，
+    # 文档里「说明 → 参数表 → 注意事项」的顺序会被打乱。
+    for child in document.element.body.iterchildren():
+        if child.tag == qn("w:p"):
+            para = Paragraph(child, document)
+            if para.text.strip():
+                parts.append(para.text)
+        elif child.tag == qn("w:tbl"):
+            table = Table(child, document)
+            rows: list[list[str]] = []
+            for row in table.rows:
+                cells: list[str] = []
+                last_tc = None
+                for cell in row.cells:
+                    tc = cell._tc
+                    # 横向合并的单元格在 python-docx 里会被重复返回同一个 tc：
+                    # 第一格保留文字，后面的合并位置留空占位，保持列对齐。
+                    value = "" if tc is last_tc else cell.text
+                    last_tc = tc
+                    cells.append(value)
+                if any(c.strip() for c in cells):
+                    rows.append(cells)
+            rendered = _markdown_table(rows)
+            if rendered:
+                parts.append(rendered)
     return "\n".join(parts)
 
 
@@ -85,14 +186,17 @@ def _from_xlsx(data: bytes) -> str:
 
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     parts: list[str] = []
-    for sheet in wb.worksheets:
-        parts.append(f"### {sheet.title}")
-        for row in sheet.iter_rows(values_only=True):
-            cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
-            if cells:
-                parts.append(" | ".join(cells))
-        parts.append("")
-    wb.close()
+    try:
+        for sheet in wb.worksheets:
+            parts.append(f"### {sheet.title}")
+            rows = list(sheet.iter_rows(values_only=True))
+            rendered = _markdown_table(rows)
+            if rendered:
+                parts.append("")
+                parts.append(rendered)
+            parts.append("")
+    finally:
+        wb.close()
     return "\n".join(parts)
 
 
@@ -132,6 +236,8 @@ def extract(filename: str, data: bytes) -> str:
         text = _from_docx(data)
     elif ext == ".xlsx":
         text = _from_xlsx(data)
+    elif ext == ".csv":
+        text = _from_csv(data)
     else:
         # 未知扩展名也当文本试一把：能解出可读内容就用，解不出再说
         text = _decode(data)

@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "BLOCKED_FALLBACK",
     "answer",
+    "build_system_prompt",
     "load_config",
     "load_filters",
     "load_model",
@@ -244,6 +245,16 @@ def system_text(cfg: BotAIConfig, files_text: str = "") -> str:
             "你是一个乐于助人的聊天助手。回答简洁、准确、口语化，不要长篇大论。"
         )
 
+    if files_text.strip():
+        # 只约束有资料来源的问答：让模型把「哪句话依据哪份资料」写在句末，
+        # 由后处理解析出结构化引用；模型不写时也不会丢来源，见 attach_citations。
+        parts.append(
+            "## 引用规则（知识库）\n"
+            "回答用到「知识库」里的资料时，在相关句末保留对应来源编号，例如 [S1]。"
+            "只能使用资料里实际列出的编号；没采用的来源不要标。"
+            "资料里没有的内容直接说明不清楚，不要编造来源、数字或承诺。"
+        )
+
     # 永远放在最后：成本、毛利这类数据常常就躺在用户上传的资料里，
     # 不显式禁止的话模型看到「资料里写了」就会照念
     parts.append(SENSITIVE_POLICY)
@@ -257,7 +268,15 @@ MAX_SYSTEM_CHARS = 30_000
 async def build_system_text(
     session: AsyncSession, cfg: BotAIConfig, query: str = ""
 ) -> str:
-    """带上知识库的完整系统提示词。
+    """带上知识库的完整系统提示词（兼容旧调用，只返回提示词）。"""
+    text, _context = await build_system_prompt(session, cfg, query)
+    return text
+
+
+async def build_system_prompt(
+    session: AsyncSession, cfg: BotAIConfig, query: str = ""
+):
+    """带上知识库的完整系统提示词，同时返回本次检索/注入的知识上下文。
 
     两个成本开关：
 
@@ -267,51 +286,54 @@ async def build_system_text(
        大知识库切块检索（全量必然被截断，等于后面的没传）。
     """
     from app.services import knowledge_rag
+    from app.services.knowledge_rag import KnowledgeContext
 
-    files_text = ""
+    context = KnowledgeContext()
     if getattr(cfg, "knowledge_enabled", False):
         total = await knowledge_rag.total_chars(session, cfg.bot_id)
-
-        async def _full() -> str:
-            from app.models.ai_chat import AIKnowledgeFile
-
-            rows = (
-                await session.execute(
-                    select(AIKnowledgeFile)
-                    .where(AIKnowledgeFile.bot_id == cfg.bot_id)
-                    .order_by(AIKnowledgeFile.id.asc())
-                )
-            ).scalars().all()
-            if not rows:
-                return ""
-            return "\n\n".join(
-                f"#### {r.filename}\n{(r.content or '').strip()}" for r in rows
-            )
-
-        if total <= knowledge_rag.FULL_INJECT_LIMIT:
-            files_text = await _full()
+        if total <= 0:
+            # 开关打开了，但一份启用的文件都没有：不拼资料，也不记为命中
+            context = KnowledgeContext(mode="off")
+        elif total <= knowledge_rag.FULL_INJECT_LIMIT:
+            context = await knowledge_rag.build_full_context(session, cfg.bot_id)
         else:
-            files_text = await knowledge_rag.retrieve(session, cfg.bot_id, query)
-
-            if not files_text:
+            retrieval = await knowledge_rag.retrieve_context(
+                session, cfg.bot_id, query
+            )
+            context = retrieval
+            if not retrieval.hit:
                 # 检索零命中。最常见的原因是「词不匹配」：用户问「定价」，
                 # 文档写的是「多少钱/价格/套餐」。这时候直接答「没查到」，
                 # 用户会认为知识库白传了 —— 所以只要总量还在可控范围就退回全量。
                 if total <= knowledge_rag.FALLBACK_FULL_LIMIT:
-                    files_text = await _full()
+                    full_ctx = await knowledge_rag.build_full_context(
+                        session, cfg.bot_id
+                    )
+                    if full_ctx.hit:
+                        full_ctx.mode = "fallback_full"
+                        full_ctx.latency_ms = retrieval.latency_ms
+                        full_ctx.rerank_used = False
+                        full_ctx.query = query
+                        context = full_ctx
+                    else:
+                        # 极端的并发撤回：查询期间最后一份文件被停用
+                        context = KnowledgeContext(mode="off")
                     logger.info(
                         "机器人 %s 检索未命中，退回全量拼接（%s 字）",
                         cfg.bot_id,
                         total,
                     )
                 else:
+                    context.mode = "miss"
+                    context.hit = False
                     logger.info(
                         "机器人 %s 知识库 %s 字，本次提问没检索到相关内容",
                         cfg.bot_id,
                         total,
                     )
 
-    text = system_text(cfg, files_text)
+    # full / fallback_full 都带来源；off / miss 时 context.text 为空串
+    text = system_text(cfg, context.text)
     if len(text) > MAX_SYSTEM_CHARS:
         logger.warning(
             "机器人 %s 的提示词过长（%s 字），已截断到 %s",
@@ -320,7 +342,30 @@ async def build_system_text(
             MAX_SYSTEM_CHARS,
         )
         text = text[:MAX_SYSTEM_CHARS] + "\n\n（资料过长，已截断）"
-    return text
+    return text, context
+
+
+def _attach_answer_sources(text: str, context):
+    """给最终答案加来源脚注；context 没有来源时原样返回。"""
+    if not context or not getattr(context, "sources", None) or not text:
+        return text, []
+    from app.services import knowledge_rag
+
+    return knowledge_rag.attach_citations(text, context.sources)
+
+
+def _kb_log_fields(context, citations: list[dict] | None = None) -> dict:
+    """写 ai_usage_logs 时统一带上的知识库可观测字段。"""
+    if context is None:
+        return {}
+    return {
+        "kb_mode": getattr(context, "mode", "off") or "off",
+        "kb_hit": bool(getattr(context, "hit", False)),
+        "kb_chunks": int(getattr(context, "chunks", 0) or 0),
+        "kb_citations": citations,
+        "rerank_used": bool(getattr(context, "rerank_used", False)),
+        "retrieval_ms": getattr(context, "latency_ms", None),
+    }
 
 
 # ---------------------------------------------------------------- 风险控制
@@ -594,8 +639,9 @@ async def answer(
     turns = int(cfg.context_turns or 0)
     history = _history_of(key, turns)
 
+    system_prompt, knowledge = await build_system_prompt(session, cfg, content)
     messages: list[dict] = [
-        {"role": "system", "content": await build_system_text(session, cfg, content)},
+        {"role": "system", "content": system_prompt},
         *history,
         {"role": "user", "content": content},
     ]
@@ -619,6 +665,7 @@ async def answer(
             ok=False,
             error=result,
             asker=msg.user_openid,
+            **_kb_log_fields(knowledge),
         )
         logger.warning("机器人 %s 调用 AI 失败：%s", bot.id, result)
         return ("text", cfg.error_text or "AI 暂时不可用，稍等一下再试。")
@@ -637,13 +684,15 @@ async def answer(
     # 入站已经过滤过一次，但模型自己「说」出来的东西没人管过 —— 这才是最危险的。
     filters = await load_filters(session, bot.id)
     cleaned, risk_level, risk_reason = scan(result, filters)
+    citations: list[dict] = []
     if risk_level == "blocked":
         # 拦截照样计费：模型已经把 token 烧完了，成本客观存在
         final_text = (cfg.blocked_text or BLOCKED_FALLBACK).strip()
-    elif risk_level == "warn":
-        final_text = cleaned + WARN_TAIL
     else:
-        final_text = cleaned
+        base_text = cleaned + WARN_TAIL if risk_level == "warn" else cleaned
+        # 来源脚注加在敏感词处理之后：模型只负责 [S1] 内联标记，
+        # 文件和段落由服务端根据真实上下文生成，不会出现模型编造的文件名。
+        final_text, citations = _attach_answer_sources(base_text, knowledge)
 
     ai_credits.log_usage(
         session,
@@ -664,6 +713,7 @@ async def answer(
         risk_level=risk_level,
         risk_reason=risk_reason,
         streamed=False,
+        **_kb_log_fields(knowledge, citations),
     )
 
     if not consumed:
@@ -705,18 +755,24 @@ async def preview(
     if model is None:
         return {"ok": False, "error": "平台上没有启用的模型", "answer": ""}
 
+    query = (text or "").strip()
+    system_prompt, knowledge = await build_system_prompt(session, cfg, query)
     messages = [
-        {"role": "system", "content": await build_system_text(session, cfg, content)},
-        {"role": "user", "content": (text or "").strip()[: int(cfg.max_input_chars or 500)]},
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": query[: int(cfg.max_input_chars or 500)]},
     ]
     started = time.perf_counter()
     ok, result, tokens_in, tokens_out = await _complete(model, messages, cfg)
     latency = int((time.perf_counter() - started) * 1000)
 
     weight = int(model.output_weight or 3)
+    answer_text = result if ok else ""
+    citations: list[dict] = []
+    if ok:
+        answer_text, citations = _attach_answer_sources(answer_text, knowledge)
     return {
         "ok": ok,
-        "answer": result if ok else "",
+        "answer": answer_text,
         "error": "" if ok else result,
         "model": model.name,
         "model_code": model.code,
@@ -725,6 +781,8 @@ async def preview(
         "cost_tokens": max(1, tokens_in + tokens_out * weight) if ok else 0,
         "latency_ms": latency,
         "system_prompt": messages[0]["content"],
+        "citations": citations,
+        **knowledge.meta(),
     }
 
 
@@ -894,8 +952,9 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
 
     key = _hkey(bot.id, msg.scene, msg.user_openid or msg.group_openid)
     turns = int(cfg.context_turns or 0)
+    system_prompt, knowledge = await build_system_prompt(session, cfg, content)
     messages: list[dict] = [
-        {"role": "system", "content": await build_system_text(session, cfg, text)},
+        {"role": "system", "content": system_prompt},
         *_history_of(key, turns),
         {"role": "user", "content": content},
     ]
@@ -955,6 +1014,7 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
                     risk_level="blocked",
                     risk_reason=hit,
                     streamed=True,
+                    **_kb_log_fields(knowledge),
                 )
                 yield ("blocked", hit)
                 return
@@ -979,6 +1039,7 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
                 asker=msg.user_openid,
                 question=content,
                 streamed=True,
+                **_kb_log_fields(knowledge),
             )
             yield ("error", str(data))
             return
@@ -990,15 +1051,14 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
 
     # 收尾统一处理替换类词：中途只判 block，替换放最后一片（replace 模式会覆盖前面的原样）
     scanned, risk_level, risk_reason = scan(raw_text, filters)
+    citations: list[dict] = []
     if risk_level == "blocked":
         final_text = (cfg.blocked_text or BLOCKED_FALLBACK).strip()
         remember_text = ""
-    elif risk_level == "warn":
-        # 替换过的内容照样发，但末尾说明一句（不然用户以为模型自己抽风）
-        final_text = scanned + WARN_TAIL
-        remember_text = scanned
     else:
-        final_text = scanned
+        # 替换过的内容照样发，但末尾说明一句（不然用户以为模型自己抽风）
+        base_text = scanned + WARN_TAIL if risk_level == "warn" else scanned
+        final_text, citations = _attach_answer_sources(base_text, knowledge)
         remember_text = scanned
 
     latency = int((time.perf_counter() - started) * 1000)
@@ -1031,6 +1091,7 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
         risk_level=risk_level,
         risk_reason=risk_reason,
         streamed=True,
+        **_kb_log_fields(knowledge, citations),
     )
 
     if not consumed:
@@ -1053,12 +1114,34 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
         yield ("error", "平台上没有启用的模型")
         return
 
+    query = (text or "").strip()
+    system_prompt, knowledge = await build_system_prompt(session, cfg, query)
     messages = [
-        {"role": "system", "content": await build_system_text(session, cfg, text)},
+        {"role": "system", "content": system_prompt},
         {
             "role": "user",
-            "content": (text or "").strip()[: int(cfg.max_input_chars or 500)],
+            "content": query[: int(cfg.max_input_chars or 500)],
         },
     ]
     async for event in stream_complete(model, messages, cfg):
-        yield event
+        kind, data = event
+        if kind == "delta":
+            yield event
+        elif kind == "error":
+            yield event
+            return
+        else:  # done
+            tokens_in, tokens_out, raw_text = data
+            final_text, citations = _attach_answer_sources(
+                str(raw_text).strip(), knowledge
+            )
+            # 先推 meta（结构化来源快照），再推 done（最终全文，含来源脚注）。
+            # 旧消费端只识别 delta/done/error 时会忽略 meta，不影响兼容。
+            yield (
+                "meta",
+                {
+                    "citations": citations,
+                    **knowledge.meta(),
+                },
+            )
+            yield ("done", (tokens_in, tokens_out, final_text))

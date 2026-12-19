@@ -9,6 +9,7 @@ openid 前缀）、线程按时间合并、能发消息并落发送日志、分�
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import uuid
@@ -20,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.services.qq_api import Ed25519Signer  # noqa: E402
 
-BASE = "http://127.0.0.1:8000"
+# 默认打本机 8000；要拿别的实例（比如 8001 的测试实例）验证时用 YPT_BASE 覆盖
+BASE = os.environ.get("YPT_BASE", "http://127.0.0.1:8000")
 SECRET = "S" * 32
 PASSWORD = "Passw0rd!2026"
 GROUP = "GROUP_CHAT_TEST"
@@ -293,6 +295,49 @@ def main() -> int:
         check("before_at 只回更早的", all(x["created_at"] < cutoff for x in earlier),
               str([x["created_at"] for x in earlier][:3]))
 
+    print("6b) 已读游标：打开会话后红点归零，新消息再点亮")
+    r = client.get("/api/v1/chat/conversations", headers=headers, params={"bot_id": bot_id})
+    items = (r.json() or {}).get("items") or []
+    conv = next((c for c in items if c["target"] == GROUP and c["scene"] == "group"), None)
+    # 第一次拉列表时历史消息按「已读」起算，不然老会话一进来就顶着几十个假红点
+    check("历史会话初始未读为 0", conv is not None and conv["unread_count"] == 0,
+          str(conv.get("unread_count")) if conv else "none")
+
+    push(client, appid, "未读一条")
+    time.sleep(1.5)
+    r = client.get("/api/v1/chat/conversations", headers=headers, params={"bot_id": bot_id})
+    conv = next(
+        (c for c in (r.json().get("items") or []) if c["target"] == GROUP and c["scene"] == "group"),
+        None,
+    )
+    check("新消息进来后未读变 1", conv is not None and conv["unread_count"] == 1,
+          str(conv["unread_count"]) if conv else "none")
+
+    r = client.post(
+        "/api/v1/chat/read",
+        json={"bot_id": bot_id, "scene": "group", "target": GROUP},
+        headers=headers,
+    )
+    check("标记已读 200", r.status_code == 200, r.text[:200])
+    r = client.get("/api/v1/chat/conversations", headers=headers, params={"bot_id": bot_id})
+    conv = next(
+        (c for c in (r.json().get("items") or []) if c["target"] == GROUP and c["scene"] == "group"),
+        None,
+    )
+    check("已读后未读归零", conv is not None and conv["unread_count"] == 0,
+          str(conv["unread_count"]) if conv else "none")
+
+    push_c2c(client, appid, "私聊未读")
+    time.sleep(1.5)
+    r = client.get("/api/v1/chat/conversations", headers=headers, params={"bot_id": bot_id})
+    items = (r.json() or {}).get("items") or []
+    g = next((c for c in items if c["target"] == GROUP and c["scene"] == "group"), None)
+    c2 = next((c for c in items if c["target"] == C2C_OPENID and c["scene"] == "c2c"), None)
+    check("已读按会话独立：群聊仍为 0", g is not None and g["unread_count"] == 0,
+          str(g["unread_count"]) if g else "none")
+    check("单聊自己点亮未读 1", c2 is not None and c2["unread_count"] == 1,
+          str(c2["unread_count"]) if c2 else "none")
+
     print("7) 越权")
     other = f"other_{uuid.uuid4().hex[:6]}"
     client.post("/api/v1/auth/register", json={"username": other, "password": PASSWORD})
@@ -309,6 +354,12 @@ def main() -> int:
         headers=oh,
     )
     check("别人不能借它发消息（404）", r.status_code == 404, r.text[:200])
+    r = client.post(
+        "/api/v1/chat/read",
+        json={"bot_id": bot_id, "scene": "group", "target": GROUP},
+        headers=oh,
+    )
+    check("别人不能标记该机器人已读（404）", r.status_code == 404, r.text[:200])
 
     print(f"\n结果：通过 {ok_count}，失败 {fail_count}")
     return 0 if fail_count == 0 else 2

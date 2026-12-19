@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+import json
 from datetime import datetime
 
 from sqlalchemy import select, text
@@ -249,12 +250,30 @@ def log_usage(
     risk_level: str = "none",
     risk_reason: str | None = None,
     streamed: bool = False,
+    kb_mode: str = "off",
+    kb_hit: bool = False,
+    kb_chunks: int = 0,
+    kb_citations: list[dict] | str | None = None,
+    rerank_used: bool = False,
+    retrieval_ms: int | None = None,
 ) -> AIUsageLog:
     """写一条调用明细（不 commit，跟着调用方的事务走）。
 
     审计字段（question / answer / risk_*）是后加的：只记 token 数的话，
     管理员事后想知道「机器人到底回了什么」就只能猜。
+
+    知识库字段（kb_* / rerank_used / retrieval_ms）记录这次回答用没用知识、
+    哪些来源进了上下文以及答案最终展示了哪些来源，供命中率/成本/准确率报表聚合。
+    来源用快照 JSON 保存：文件之后被改或被撤回，历史问答仍可核对当时的依据。
     """
+    citations_text: str | None
+    if isinstance(kb_citations, str):
+        citations_text = kb_citations or None
+    elif kb_citations:
+        citations_text = json.dumps(kb_citations, ensure_ascii=False, separators=(",", ":"))
+    else:
+        citations_text = None
+
     row = AIUsageLog(
         user_id=user_id,
         bot_id=bot_id,
@@ -273,6 +292,12 @@ def log_usage(
         risk_level=(risk_level or "none")[:16],
         risk_reason=(risk_reason or "")[:300] or None,
         streamed=bool(streamed),
+        kb_mode=(kb_mode or "off")[:16],
+        kb_hit=bool(kb_hit),
+        kb_chunks=max(0, int(kb_chunks or 0)),
+        kb_citations=citations_text,
+        rerank_used=bool(rerank_used),
+        retrieval_ms=retrieval_ms,
     )
     session.add(row)
     return row

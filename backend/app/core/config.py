@@ -193,6 +193,16 @@ class Settings(BaseSettings):
     #: 归还额度：上游失败时是否把预扣的额度退回去（默认开）
     AI_REFUND_ON_FAIL: bool = True
 
+    # ---- 知识库检索规模化阈值 ----
+    # 现在向量存 JSON、检索时在进程内算余弦；几千个分块的耗时是毫秒级。
+    # 不提前引入 pgvector 的扩展/镜像/运维复杂度，但必须有一条明确的迁移线：
+    #   单台机器人「启用文件」的分块数 ≥ 20,000 → 预警并开始准备
+    #   单台机器人「启用文件」的分块数 ≥ 30,000 → 必须迁移 pgvector
+    # 只按启用的文件计：停用文件不参与检索，不该把迁移时间提前。
+    # 真正迁移的步骤、DDL 与回滚见 docs/KNOWLEDGE-RAG.md。
+    KB_PGVECTOR_WARN_CHUNKS: int = 20_000
+    KB_PGVECTOR_MIGRATE_CHUNKS: int = 30_000
+
     # 前端站点地址，用于拼重置链接；留空则退回 PUBLIC_BASE_URL
     FRONTEND_BASE_URL: str = ""
 

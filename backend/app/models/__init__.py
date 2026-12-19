@@ -25,7 +25,9 @@ from app.models.ai_chat import (
     AICreditAccount,
     AICreditLog,
     AICreditPack,
+    AIAnswerFeedback,
     AIKnowledgeChunk,
+    AIKnowledgeFAQ,
     AIKnowledgeFile,
     AIModel,
     AIUsageLog,
@@ -42,6 +44,7 @@ from app.models.billing import (
     QuotaPackageScope,
 )
 from app.models.event import BotEvent, EventSource, EventStatus, MessageQuotaUsage
+from app.models.chat import ConversationRead
 from app.models.function import UserFunction
 from app.models.plan import Plan, Subscription, UsageMonth
 from app.models.ops import GlobalFilter, MessageTail, SendLog, WelcomeMessage
@@ -80,6 +83,7 @@ __all__ = [
     "UpdateLog",
     "SystemConfig",
     "BotEvent",
+    "ConversationRead",
     "EventStatus",
     "EventSource",
     "MessageQuotaUsage",
@@ -109,4 +113,6 @@ __all__ = [
     "BotAIConfig",
     "AIKnowledgeFile",
     "AIKnowledgeChunk",
+    "AIKnowledgeFAQ",
+    "AIAnswerFeedback",
 ]

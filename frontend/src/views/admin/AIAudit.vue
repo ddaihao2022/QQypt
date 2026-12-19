@@ -62,27 +62,31 @@
         :loading="loading"
         row-key="id"
         size="small"
+        :expand-column-width="40"
         :pagination="pagination"
-        :scroll="{ x: 1200 }"
+        :scroll="{ x: 1150 }"
         @change="onTableChange"
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'created_at'">
-            {{ formatTime(record.created_at) }}
+            <span class="nowrap">{{ formatTime(record.created_at) }}</span>
           </template>
           <template v-else-if="column.key === 'bot'">
-            <div>{{ record.bot_name }}</div>
-            <div class="muted">#{{ record.bot_id }}</div>
+            <!-- 定宽 + 省略：名称长了只截断，不能把一列压成竖排单字 -->
+            <div class="nowrap" :title="`${record.bot_name || ''} #${record.bot_id}`">
+              {{ record.bot_name || '—' }}
+            </div>
+            <div class="muted nowrap">#{{ record.bot_id }}</div>
           </template>
           <template v-else-if="column.key === 'user'">
-            <div>{{ record.username }}</div>
+            <div class="nowrap" :title="record.username">{{ record.username || '—' }}</div>
             <div class="muted">{{ record.scene === 'group' ? '群聊' : '私聊' }}</div>
           </template>
           <template v-else-if="column.key === 'question'">
-            <span class="ellipsis">{{ record.question || '—' }}</span>
+            <span class="clamp" :title="record.question || ''">{{ record.question || '—' }}</span>
           </template>
           <template v-else-if="column.key === 'answer'">
-            <span class="ellipsis">{{ record.answer || '—' }}</span>
+            <span class="clamp" :title="record.answer || ''">{{ record.answer || '—' }}</span>
           </template>
           <template v-else-if="column.key === 'risk'">
             <a-tag :color="riskColor(record.risk_level)">{{ riskLabel(record.risk_level) }}</a-tag>
@@ -154,15 +158,19 @@ const total = ref(0)
 
 const stats = reactive({ total: 0, none: 0, warn: 0, blocked: 0 })
 
+// 列宽给足关键列（时间、机器人、用户），把剩下的空间留给「回复」。
+// 之前不写死列宽，实际布局是 auto：中文能任意断行，「机器人」的最小宽度就只有一个字，
+// 浏览器于是把它压成竖排单字、把宽度全给最长的那列「回复」——这就是那张表难看的原因。
+// 现在配合固定布局（见样式里的 table-layout），这些宽度才是真的。
 const columns = [
-  { title: '时间', key: 'created_at', width: 150 },
+  { title: '时间', key: 'created_at', width: 140 },
   { title: '机器人', key: 'bot', width: 150 },
-  { title: '用户', key: 'user', width: 120 },
-  { title: '提问', key: 'question', width: 220 },
-  { title: '回复', key: 'answer', width: 260 },
-  { title: '风险', key: 'risk', width: 110 },
-  { title: '来源', key: 'kind', width: 140 },
-  { title: '消耗', key: 'cost', width: 90 },
+  { title: '用户', key: 'user', width: 108 },
+  { title: '提问', key: 'question', width: 196 },
+  { title: '回复', key: 'answer', width: 280 },
+  { title: '风险', key: 'risk', width: 80 },
+  { title: '来源', key: 'kind', width: 100 },
+  { title: '消耗', key: 'cost', width: 56, align: 'right' },
 ]
 
 const pagination = reactive({
@@ -240,13 +248,35 @@ onMounted(load)
   font-size: 12px;
   color: var(--brand-text-secondary);
 }
-.ellipsis {
-  display: inline-block;
-  max-width: 100%;
+.nowrap {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  vertical-align: bottom;
+}
+/* 提问 / 回复：最多两行，超了就省略；完整内容看 hover 提示或展开行 */
+.clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  line-height: 1.6;
+}
+/* 定宽布局：让下面声明的 width 真正生效。
+   a-table 的 table-layout 属性在 ant-design-vue 4 里声明了却没往下传，
+   不给这条 CSS 就会退回 auto —— 长文本列（回复）把「机器人」挤成竖排单字。 */
+.ai-audit :deep(.ant-table table) {
+  table-layout: fixed;
+}
+/* 单元格顶对齐：机器人和用户是两行，居中对齐会跟右边的大段正文错位 */
+.ai-audit :deep(.ant-table-thead > tr > th) {
+  white-space: nowrap;
+}
+.ai-audit :deep(.ant-table-tbody > tr > td) {
+  vertical-align: top;
+  padding-top: 10px;
+  padding-bottom: 10px;
 }
 .risk-info {
   margin-left: 4px;

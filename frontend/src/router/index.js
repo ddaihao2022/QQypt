@@ -77,6 +77,12 @@ const routes = [
         meta: { menu: '/ai/knowledge' },
       },
       {
+        path: 'ai/knowledge/report',
+        name: 'AIKnowledgeReport',
+        component: () => import('@/views/ai/AIKnowledgeReport.vue'),
+        meta: { menu: '/ai/knowledge/report' },
+      },
+      {
         path: 'billing/plans',
         name: 'Plans',
         component: () => import('@/views/billing/Plans.vue'),

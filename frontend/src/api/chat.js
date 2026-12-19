@@ -13,6 +13,10 @@ export const chatApi = {
   targets(params) {
     return api.get('/v1/chat/targets', { params })
   },
+  // 已读：游标由服务端取「该会话最新一条入站事件」，这里只报哪个会话被读了
+  read(data) {
+    return api.post('/v1/chat/read', data)
+  },
   // 智能发送：不用传 msg_id，后端自己决定主动还是引用最近一条
   send(data) {
     return api.post('/v1/chat/send', data)

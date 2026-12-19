@@ -216,7 +216,7 @@
       <p class="footnote">
         机器人的 AppID / AppSecret 在
         <a href="https://q.qq.com/qqbot" target="_blank" rel="noreferrer">QQ 开放平台</a>
-        获取
+        获取 · <a href="/help/" target="_blank" rel="noreferrer">使用手册</a>
       </p>
       </div>
     </main>

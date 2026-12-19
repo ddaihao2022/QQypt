@@ -41,8 +41,12 @@ export const aiChatApi = {
   deleteKnowledge(botId, fileId) {
     return api.delete(`/v1/bots/${botId}/ai/knowledge/${fileId}`)
   },
+  // 单份资料的启停：停用后立即不参与检索/全量拼接，索引与 FAQ 保留，重新启用无需重建
+  updateKnowledge(botId, fileId, data) {
+    return api.patch(`/v1/bots/${botId}/ai/knowledge/${fileId}`, data)
+  },
 
-  // ===== AI 索引（用 LLM 给分块补同义词）=====
+  // ===== AI 索引（向量 / 关键词标签）与 FAQ =====
   indexStatus(botId) {
     return api.get(`/v1/bots/${botId}/ai/knowledge/index/status`)
   },
@@ -54,6 +58,31 @@ export const aiChatApi = {
   },
   resetIndex(botId) {
     return api.post(`/v1/bots/${botId}/ai/knowledge/index/reset`)
+  },
+  // 生成一批 FAQ（每块最多生成几条问法），前端循环调用直到 remaining=0
+  generateFaq(botId, limit = 3) {
+    return api.post(`/v1/bots/${botId}/ai/knowledge/faq`, null, {
+      params: { limit },
+      timeout: 120000,
+    })
+  },
+
+  // ===== 知识库质量报表（命中率 / 准确率 / 成本 / 最近问答）=====
+  knowledgeReport(params) {
+    // silent：后端未上线或暂无数据时由报表页自己展示空态/错误提示，不弹全局报错
+    return api.get('/v1/ai/reports/knowledge', { params, silent: true })
+  },
+  // 兼容别名：按「动作 + 资源」命名的调用方
+  reportKnowledge(params) {
+    return api.get('/v1/ai/reports/knowledge', { params, silent: true })
+  },
+  setAnswerFeedback(logId, label, note) {
+    const body = { label }
+    if (note !== undefined && note !== null) body.note = note
+    return api.post(`/v1/ai/logs/${logId}/feedback`, body)
+  },
+  clearAnswerFeedback(logId) {
+    return api.delete(`/v1/ai/logs/${logId}/feedback`)
   },
 
   // ===== 账号额度 =====

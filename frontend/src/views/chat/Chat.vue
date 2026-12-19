@@ -243,6 +243,7 @@ let es = null
 let esRetry = null
 let sseFailures = 0
 let convDebounce = null
+let readTimer = null
 
 const botOptions = computed(() =>
   bots.value.map((b) => ({
@@ -334,6 +335,37 @@ const reloadConversations = async (silent = false) => {
   }
 }
 
+// ---------------------------------------------------------------- 已读游标
+
+// 红点 = 这个会话里还没看过的入站消息数，游标落库在后端（conversation_reads）。
+// 三个时机推进它：打开会话、开着会话收到新消息、从后台切回来。
+// 本地先清零再请求，红点不用等网络回来才消失。
+const markRead = async (conv) => {
+  if (!conv || !botId.value) return
+  if (readTimer) {
+    clearTimeout(readTimer)
+    readTimer = null
+  }
+  const hit = conversations.value.find((c) => c.target === conv.target && c.scene === conv.scene)
+  if (hit) hit.unread_count = 0
+  if (active.value && active.value.target === conv.target && active.value.scene === conv.scene) {
+    active.value.unread_count = 0
+  }
+  try {
+    await chatApi.read({ bot_id: botId.value, scene: conv.scene, target: conv.target })
+  } catch (e) {
+    return // 失败就先留着本地状态，下次轮询/推送再补
+  }
+  await reloadConversations(true)
+}
+
+// 消息一条条进来时没必要每条都打一次接口，攒一下再标
+const scheduleMarkRead = () => {
+  if (!active.value || !botId.value) return
+  if (readTimer) clearTimeout(readTimer)
+  readTimer = setTimeout(() => markRead(active.value), 800)
+}
+
 const openConversation = async (conv) => {
   // 会话的场景来自条目本身，不再依赖顶部筛选器
   active.value = { ...conv }
@@ -344,6 +376,8 @@ const openConversation = async (conv) => {
   nextBefore.value = null
   await loadMessages()
   await scrollToBottom()
+  // 打开就算读过了：红点立刻清掉，游标落库后再对账一次列表
+  await markRead(active.value)
 }
 
 const loadMessages = async () => {
@@ -437,6 +471,8 @@ const refreshThread = async () => {
       (a, b) => parseServerTime(a.created_at) - parseServerTime(b.created_at)
     )
     if (keepBottom) await scrollToBottom()
+    // 会话开着、人也在前台：新来的消息就算读过了
+    if (!document.hidden) scheduleMarkRead()
   } catch (e) {
     /* 轮询失败不打扰用户，下一轮再说 */
   }
@@ -552,7 +588,8 @@ const doSend = async () => {
       draft.value.content = ''
       await loadMessages()
       await scrollToBottom()
-      await reloadConversations(true)
+      // 自己发过话，说明这个会话已经看过了：顺手把红点收掉
+      await markRead(active.value)
     } else {
       message.error(data.error || '发送失败，去看发送日志')
       await loadMessages()
@@ -569,6 +606,7 @@ const onVisibility = () => {
   if (document.hidden) return
   reloadConversations(true)
   refreshThread()
+  scheduleMarkRead()
   if (sseState.value !== 'live') openStream()
 }
 
@@ -583,6 +621,7 @@ onBeforeUnmount(() => {
   stopPolling()
   closeStream()
   if (convDebounce) clearTimeout(convDebounce)
+  if (readTimer) clearTimeout(readTimer)
   document.removeEventListener('visibilitychange', onVisibility)
 })
 </script>

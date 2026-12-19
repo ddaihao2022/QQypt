@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.crypto import decrypt_secret
-from app.models.ai_chat import AIKnowledgeChunk, AIModel
+from app.models.ai_chat import AIKnowledgeChunk, AIKnowledgeFile, AIModel
 
 logger = logging.getLogger(__name__)
 
@@ -90,16 +90,20 @@ def _cosine(a: list[float], b: list[float]) -> float:
 async def build_vectors(
     session: AsyncSession, bot_id: int, model: AIModel, limit: int = 40
 ) -> dict:
-    """给还没算向量的分块算向量。
+    """给启用文件中还没算向量的分块增量补向量。
 
     分批是为了让前端能显示进度；一次算几十块，几十秒内能跑完一个小知识库。
+    只处理启用文件：停用的资料不花 embedding 成本；已算过向量的块原样保留，
+    因此增量上传 / 修改单个文件后只需要给新块补向量，不用整库重算。
     """
     rows = (
         await session.execute(
             select(AIKnowledgeChunk)
+            .join(AIKnowledgeFile, AIKnowledgeFile.id == AIKnowledgeChunk.file_id)
             .where(
                 AIKnowledgeChunk.bot_id == bot_id,
                 AIKnowledgeChunk.embedding.is_(None),
+                AIKnowledgeFile.enabled.is_(True),
             )
             .order_by(AIKnowledgeChunk.id.asc())
             .limit(max(1, limit))
@@ -128,9 +132,11 @@ async def build_vectors(
     left = (
         await session.execute(
             select(AIKnowledgeChunk.id)
+            .join(AIKnowledgeFile, AIKnowledgeFile.id == AIKnowledgeChunk.file_id)
             .where(
                 AIKnowledgeChunk.bot_id == bot_id,
                 AIKnowledgeChunk.embedding.is_(None),
+                AIKnowledgeFile.enabled.is_(True),
             )
             .limit(1)
         )
@@ -139,19 +145,25 @@ async def build_vectors(
     return {"done": len(rows), "failed": 0, "remaining": 1 if left else 0}
 
 
-async def search(
+async def search_scored(
     session: AsyncSession, bot_id: int, query: str, model: AIModel, top_k: int = 5
-) -> list[int]:
-    """语义检索：把问题转成向量，和所有分块算余弦相似度。
+) -> list[tuple[int, float]]:
+    """向量召回：把问题转成向量，和启用文件的分块算余弦相似度。
 
-    几千块在内存里算余弦是毫秒级的，不值得为它上 pgvector（要改镜像、加扩展）。
-    真到几万块时再说。
+    返回 ``[(chunk_id, cosine)]``（按相似度降序），供 RRF 与关键词各路名次融合。
+    只召回启用文件：文件停用后它已有的向量不会被查到，重新启用立即恢复。
+
+    当前在内存里算余弦；几千块是毫秒级，不提前引入 pgvector。规模化阈值见
+    ``knowledge_scale`` 与 docs/KNOWLEDGE-RAG.md。
     """
     rows = (
         await session.execute(
-            select(AIKnowledgeChunk.id, AIKnowledgeChunk.embedding).where(
+            select(AIKnowledgeChunk.id, AIKnowledgeChunk.embedding)
+            .join(AIKnowledgeFile, AIKnowledgeFile.id == AIKnowledgeChunk.file_id)
+            .where(
                 AIKnowledgeChunk.bot_id == bot_id,
                 AIKnowledgeChunk.embedding.is_not(None),
+                AIKnowledgeFile.enabled.is_(True),
             )
         )
     ).all()
@@ -176,4 +188,14 @@ async def search(
 
     scored.sort(key=lambda x: (-x[0], x[1]))
     # 余弦低于 0.35 基本是不相关，带上只会干扰模型
-    return [cid for s, cid in scored[:top_k] if s >= 0.35]
+    return [(cid, float(s)) for s, cid in scored[:top_k] if s >= 0.35]
+
+
+async def search(
+    session: AsyncSession, bot_id: int, query: str, model: AIModel, top_k: int = 5
+) -> list[int]:
+    """兼容旧调用：只返回按余弦降序的 chunk id。"""
+    return [
+        cid
+        for cid, _score in await search_scored(session, bot_id, query, model, top_k)
+    ]
