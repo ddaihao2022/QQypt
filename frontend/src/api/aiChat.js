@@ -18,6 +18,22 @@ export const aiChatApi = {
   personas() {
     return api.get('/v1/ai/personas')
   },
+  // ===== TokenDance 账号连接（替代旧 AI 额度购买）=====
+  tokendanceStatus() {
+    return api.get('/v1/ai/tokendance/status')
+  },
+  tokendanceAuthorize() {
+    return api.post('/v1/ai/tokendance/authorize')
+  },
+  tokendanceDisconnect() {
+    return api.delete('/v1/ai/tokendance')
+  },
+  tokendanceModels(params) {
+    return api.get('/v1/ai/tokendance/models', { params })
+  },
+  tokendancePricing() {
+    return api.get('/v1/ai/tokendance/pricing')
+  },
   listKnowledge(botId) {
     return api.get(`/v1/bots/${botId}/ai/knowledge`)
   },
@@ -89,19 +105,12 @@ export const aiChatApi = {
   account() {
     return api.get('/v1/ai/account')
   },
-  // 侧栏总览：额度 + 每台机器人的开关状态（一次拿全，不用 N+1）
+  // 侧栏总览：每台机器人的开关状态（一次拿全，不用 N+1）
   overview() {
     return api.get('/v1/ai/overview')
   },
   models() {
     return api.get('/v1/ai/models')
-  },
-  packs() {
-    return api.get('/v1/ai/packs')
-  },
-  // 下单买额度包：直接拿支付信息（二维码/跳转），不要求先充钱包
-  buyPack(packId, quantity = 1, channel = 'alipay') {
-    return api.post(`/v1/ai/packs/${packId}/buy`, { quantity, channel })
   },
   logs(params) {
     return api.get('/v1/ai/logs', { params })

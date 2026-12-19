@@ -42,7 +42,7 @@ from app.models.ai_chat import (
     AIUsageLog,
     BotAIConfig,
 )
-from app.services import ai_credits
+from app.services import ai_credits, tokendance
 from app.services.http_pool import get_http_client
 
 logger = logging.getLogger(__name__)
@@ -336,6 +336,7 @@ async def _answer_cache_key(
             float(cfg.temperature if cfg.temperature is not None else 0.0),
             int(cfg.max_input_chars or 0),
             cfg.model_code or "",
+            getattr(cfg, "ai_source", "tokendance") or "",
             repr(cfg.updated_at),
         ),
         (
@@ -435,6 +436,17 @@ async def load_embedding_model(session: AsyncSession) -> AIModel | None:
             .limit(1)
         )
     ).scalar_one_or_none()
+
+
+async def _resolve_chat_model(session: AsyncSession, bot: Any, cfg: BotAIConfig):
+    """按机器人配置选择 AI 服务：默认 TokenDance（用户自己的 OAuth 授权），
+    仅显式 ``ai_source='platform'`` 的旧/内部配置走平台自有模型路径。
+
+    TokenDance 未连接/需重新授权时抛 ``TokenDanceError``，消息可直接引导机器人主人。
+    """
+    if tokendance.provider_of(cfg) == "tokendance":
+        return await tokendance.resolve_chat_model(session, bot, cfg)
+    return await load_model(session, cfg.model_code)
 
 
 def system_text(cfg: BotAIConfig, files_text: str = "") -> str:
@@ -709,13 +721,40 @@ def scan(text: str, filters: dict) -> tuple[str, str, str | None]:
 # ---------------------------------------------------------------- 上游调用
 
 
+def _upstream_headers(model, api_key: str, *, accept: str) -> dict:
+    """组装上游请求头；TokenDance 模型按文档附带请求级应用归因与会话粘滞标识。"""
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": accept,
+    }
+    if tokendance.is_tokendance_model(model):
+        headers["X-App-URL"] = settings.TOKENDANCE_APP_URL
+        session_id = getattr(model, "_session_id", None)
+        if session_id:
+            headers["X-Session-ID"] = str(session_id)[:128]
+    return headers
+
+
 async def _complete(
     model: AIModel, messages: list[dict], cfg: BotAIConfig
 ) -> tuple[bool, str, int, int]:
     """调一次 OpenAI 兼容接口，返回 ``(成功?, 文本或错误, 输入 token, 输出 token)``。"""
-    api_key = decrypt_secret(model.api_key or "")
+    is_tokendance = tokendance.is_tokendance_model(model)
+    # 记录本次响应头里的恢复动作/HTTP 状态，由主流程持久化并引导用户
+    model._last_recovery_action = None
+    model._last_http_status = None
+    if is_tokendance:
+        api_key = decrypt_secret(getattr(model, "_tokendance_key", "") or "")
+    else:
+        api_key = decrypt_secret(model.api_key or "")
     if not api_key:
-        return False, "平台未配置该模型的密钥", 0, 0
+        return (
+            False,
+            "TokenDance 授权密钥不可用，请重新连接" if is_tokendance else "平台未配置该模型的密钥",
+            0,
+            0,
+        )
 
     base = (model.base_url or "").rstrip("/")
     if not base:
@@ -732,10 +771,7 @@ async def _complete(
         "temperature": max(0.0, min(2.0, temperature)),
         "stream": False,
     }
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+    headers = _upstream_headers(model, api_key, accept="application/json")
 
     try:
         # 复用进程级 keep-alive 连接池，省去每次对话重新 DNS/TCP/TLS 握手
@@ -748,7 +784,12 @@ async def _complete(
     except Exception as exc:  # noqa: BLE001 - 网络异常不能冒到分发链路
         return False, f"上游连接失败：{type(exc).__name__}", 0, 0
 
+    if is_tokendance:
+        model._last_http_status = resp.status_code
     if resp.status_code >= 400:
+        if is_tokendance:
+            action = (resp.headers.get("TokenDance-Recovery-Action") or "").strip().lower()
+            model._last_recovery_action = action[:32] or None
         return False, f"上游返回 {resp.status_code}：{resp.text[:200]}", 0, 0
 
     try:
@@ -849,10 +890,31 @@ async def answer(
     if len(content) > limit_chars:
         content = content[:limit_chars]
 
-    model = await load_model(session, cfg.model_code)
+    try:
+        model = await _resolve_chat_model(session, bot, cfg)
+    except tokendance.TokenDanceError as exc:
+        logger.warning("机器人 %s TokenDance 不可用：%s", bot.id, exc.code)
+        ai_credits.log_usage(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            event_id=msg.event_id,
+            scene=msg.scene,
+            model_code=(cfg.model_code or "")[:40],
+            tokens_in=0,
+            tokens_out=0,
+            cost_tokens=0,
+            latency_ms=0,
+            ok=False,
+            error=f"TokenDance:{exc.code}",
+            asker=msg.user_openid,
+            question=content,
+        )
+        return ("text", str(exc))
     if model is None:
         logger.warning("机器人 %s 开启 AI 但平台上没有任何启用的模型", bot.id)
         return None
+    is_tokendance = tokendance.is_tokendance_model(model)
 
     per_minute = int(cfg.per_bot_minute or 0)
     if per_minute > 0 and _too_fast(bot.id, per_minute):
@@ -868,12 +930,13 @@ async def answer(
             cfg.fallback or "今天的对话次数用完啦，明天再来找我吧。",
         )
 
-    balance = await ai_credits.balance_of(session, bot.user_id)
-    if balance <= 0:
-        return (
-            "text",
-            "AI 助手的额度已经用完，需要机主在「账户 → AI 额度」里充值后才能继续使用。",
-        )
+    if not is_tokendance:
+        balance = await ai_credits.balance_of(session, bot.user_id)
+        if balance <= 0:
+            return (
+                "text",
+                "AI 助手的额度已经用完，需要机主在「账户 → AI 额度」里充值后才能继续使用。",
+            )
 
     key = _hkey(bot.id, msg.scene, msg.user_openid or msg.group_openid)
     turns = int(cfg.context_turns or 0)
@@ -937,11 +1000,27 @@ async def answer(
         {"role": "user", "content": content},
     ]
 
+    if is_tokendance:
+        # TokenDance 会话粘滞：显式 X-Session-ID 让多轮请求稳定回到缓存端点，降低输入成本
+        model._session_id = key
     started = time.perf_counter()
     ok, result, tokens_in, tokens_out = await _complete(model, messages, cfg)
     latency = int((time.perf_counter() - started) * 1000)
 
     if not ok:
+        recovery_action = ""
+        failure_error = result
+        failure_reply = cfg.error_text or "AI 暂时不可用，稍等一下再试。"
+        if is_tokendance:
+            recovery_action = await tokendance.record_recovery(
+                session, bot.user_id, model, result
+            )
+            failure_error = f"TokenDance[{recovery_action or 'error'}]: {result}"[:300]
+            failure_reply = (
+                tokendance.recovery_message(recovery_action, model_id=model.code)
+                if recovery_action
+                else failure_reply
+            )
         ai_credits.log_usage(
             session,
             user_id=bot.user_id,
@@ -954,22 +1033,35 @@ async def answer(
             cost_tokens=0,
             latency_ms=latency,
             ok=False,
-            error=result,
+            error=failure_error[:300],
             asker=msg.user_openid,
             **_kb_log_fields(knowledge),
         )
-        logger.warning("机器人 %s 调用 AI 失败：%s", bot.id, result)
-        return ("text", cfg.error_text or "AI 暂时不可用，稍等一下再试。")
+        logger.warning(
+            "机器人 %s 调用 AI 失败（%s）：%s",
+            bot.id,
+            recovery_action or ("tokendance" if is_tokendance else "platform"),
+            result,
+        )
+        return ("text", failure_reply)
 
     weight = int(model.output_weight or 3)
     cost = max(1, tokens_in + tokens_out * weight)
 
-    consumed, remaining = await ai_credits.try_consume(
-        session,
-        bot.user_id,
-        cost,
-        description=f"机器人「{bot.remark or bot.bot_name or bot.id}」调用 {model.name}",
-    )
+    if is_tokendance:
+        # TokenDance 模式由用户自己的 TokenDance 账户按量计费：不检查、不扣减 QBot AI 额度
+        consumed = True
+        await tokendance.mark_success(session, bot.user_id)
+        remaining = await ai_credits.balance_of(session, bot.user_id)
+        charged_cost = 0
+    else:
+        consumed, remaining = await ai_credits.try_consume(
+            session,
+            bot.user_id,
+            cost,
+            description=f"机器人「{bot.remark or bot.bot_name or bot.id}」调用 {model.name}",
+        )
+        charged_cost = cost if consumed else 0
 
     # 风险控制：AI 生成的内容同样要过一遍敏感词。
     # 入站已经过滤过一次，但模型自己「说」出来的东西没人管过 —— 这才是最危险的。
@@ -1003,7 +1095,7 @@ async def answer(
         model_code=model.code,
         tokens_in=tokens_in,
         tokens_out=tokens_out,
-        cost_tokens=cost if consumed else 0,
+        cost_tokens=charged_cost,
         latency_ms=latency,
         ok=consumed,
         error=None if consumed else "额度不足，未扣费",
@@ -1058,17 +1150,34 @@ async def answer(
 async def preview(
     session: AsyncSession, bot: Any, text: str
 ) -> dict:
-    """控制台「试跑」：真调一次上游，但**不扣额度、不写上下文**。
+    """控制台「试跑」：真调一次上游，不扣 QBot AI 额度、不写上下文。
 
-    平台承担试跑成本，换用户敢放心调 prompt。频率由路由层限。
+    TokenDance 模式下使用该机器人主人自己的 OAuth Key，和正式回答一样计入 TokenDance
+    账户用量（仍受路由层每分钟 5 次限流）；返回 provider/recovery_action 供控制台提示。
     """
     cfg = await load_config(session, bot.id)
     if cfg is None:
         return {"ok": False, "error": "这台机器人还没配置 AI 对话", "answer": ""}
 
-    model = await load_model(session, cfg.model_code)
+    try:
+        model = await _resolve_chat_model(session, bot, cfg)
+    except tokendance.TokenDanceError as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "answer": "",
+            "provider": "tokendance",
+            "recovery_action": exc.action or "",
+        }
     if model is None:
-        return {"ok": False, "error": "平台上没有启用的模型", "answer": ""}
+        return {
+            "ok": False,
+            "error": "平台上没有启用的模型",
+            "answer": "",
+            "provider": "platform",
+        }
+    is_tokendance = tokendance.is_tokendance_model(model)
+    provider = "tokendance" if is_tokendance else "platform"
 
     query = (text or "").strip()
     system_prompt, knowledge = await build_system_prompt(session, cfg, query)
@@ -1081,6 +1190,20 @@ async def preview(
     latency = int((time.perf_counter() - started) * 1000)
 
     weight = int(model.output_weight or 3)
+    recovery_action = ""
+    error_text = "" if ok else result
+    if is_tokendance:
+        if ok:
+            await tokendance.mark_success(session, bot.user_id)
+            await session.commit()
+        else:
+            recovery_action = await tokendance.record_recovery(
+                session, bot.user_id, model, result, commit=True
+            )
+            if recovery_action:
+                error_text = tokendance.recovery_message(
+                    recovery_action, model_id=model.code
+                )
     answer_text = result if ok else ""
     citations: list[dict] = []
     if ok:
@@ -1090,12 +1213,18 @@ async def preview(
     return {
         "ok": ok,
         "answer": answer_text,
-        "error": "" if ok else result,
+        "error": error_text,
         "model": model.name,
         "model_code": model.code,
+        "provider": provider,
+        "recovery_action": recovery_action,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
-        "cost_tokens": max(1, tokens_in + tokens_out * weight) if ok else 0,
+        "cost_tokens": (
+            0
+            if is_tokendance
+            else (max(1, tokens_in + tokens_out * weight) if ok else 0)
+        ),
         "latency_ms": latency,
         "system_prompt": messages[0]["content"],
         "citations": citations,
@@ -1120,9 +1249,18 @@ async def stream_complete(
     自己解 SSE 而不是引 openai SDK：只多几行，还能兼容那些不规范的转发站
     （有的不发 `[DONE]`、有的把 usage 放在最后一块、有的用 `data:` 不带空格）。
     """
-    api_key = decrypt_secret(model.api_key or "")
+    is_tokendance = tokendance.is_tokendance_model(model)
+    model._last_recovery_action = None
+    model._last_http_status = None
+    if is_tokendance:
+        api_key = decrypt_secret(getattr(model, "_tokendance_key", "") or "")
+    else:
+        api_key = decrypt_secret(model.api_key or "")
     if not api_key:
-        yield ("error", "平台未配置该模型的密钥")
+        yield (
+            "error",
+            "TokenDance 授权密钥不可用，请重新连接" if is_tokendance else "平台未配置该模型的密钥",
+        )
         return
 
     base = (model.base_url or "").rstrip("/")
@@ -1146,11 +1284,7 @@ async def stream_complete(
         # 让上游在最后一块里带上 usage，省去自己估算
         "stream_options": {"include_usage": True},
     }
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-    }
+    headers = _upstream_headers(model, api_key, accept="text/event-stream")
 
     collected: list[str] = []
     tokens_in = 0
@@ -1164,7 +1298,12 @@ async def stream_complete(
             headers=headers,
             timeout=float(model.timeout_seconds or 60),
         ) as resp:
+            if is_tokendance:
+                model._last_http_status = resp.status_code
             if resp.status_code >= 400:
+                if is_tokendance:
+                    action = (resp.headers.get("TokenDance-Recovery-Action") or "").strip().lower()
+                    model._last_recovery_action = action[:32] or None
                 body = await resp.aread()
                 snippet = body[:200].decode("utf-8", "replace")
                 yield ("error", f"上游返回 {resp.status_code}：{snippet}")
@@ -1244,10 +1383,33 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
     if len(content) > limit_chars:
         content = content[:limit_chars]
 
-    model = await load_model(session, cfg.model_code)
+    try:
+        model = await _resolve_chat_model(session, bot, cfg)
+    except tokendance.TokenDanceError as exc:
+        logger.warning("机器人 %s TokenDance 不可用：%s", bot.id, exc.code)
+        ai_credits.log_usage(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            event_id=msg.event_id,
+            scene=msg.scene,
+            model_code=(cfg.model_code or "")[:40],
+            tokens_in=0,
+            tokens_out=0,
+            cost_tokens=0,
+            latency_ms=0,
+            ok=False,
+            error=f"TokenDance:{exc.code}",
+            asker=msg.user_openid,
+            question=content,
+            streamed=True,
+        )
+        yield ("fallback", str(exc))
+        return
     if model is None:
         yield ("skip", None)
         return
+    is_tokendance = tokendance.is_tokendance_model(model)
 
     per_minute = int(cfg.per_bot_minute or 0)
     if per_minute > 0 and _too_fast(bot.id, per_minute):
@@ -1260,7 +1422,7 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
         yield ("fallback", cfg.fallback or "今天的对话次数用完啦，明天再来找我吧。")
         return
 
-    if await ai_credits.balance_of(session, bot.user_id) <= 0:
+    if not is_tokendance and await ai_credits.balance_of(session, bot.user_id) <= 0:
         yield (
             "fallback",
             "AI 助手的额度已经用完，需要机主在「账户 → AI 额度」里充值后才能继续使用。",
@@ -1323,6 +1485,8 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
         {"role": "user", "content": content},
     ]
 
+    if is_tokendance:
+        model._session_id = key
     started = time.perf_counter()
     collected: list[str] = []
     tokens_in = 0
@@ -1349,15 +1513,21 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
                 est_out = max(1, len(so_far) // 2)
                 weight_ = int(model.output_weight or 3)
                 est_cost = max(1, est_in + est_out * weight_)
-                consumed_hit, _ = await ai_credits.try_consume(
-                    session,
-                    bot.user_id,
-                    est_cost,
-                    description=(
-                        f"机器人「{bot.remark or bot.bot_name or bot.id}」"
-                        f"流式调用命中拦截（{model.name}）"
-                    ),
-                )
+                if is_tokendance:
+                    consumed_hit = True
+                    await tokendance.mark_success(session, bot.user_id)
+                    charged_hit = 0
+                else:
+                    consumed_hit, _ = await ai_credits.try_consume(
+                        session,
+                        bot.user_id,
+                        est_cost,
+                        description=(
+                            f"机器人「{bot.remark or bot.bot_name or bot.id}」"
+                            f"流式调用命中拦截（{model.name}）"
+                        ),
+                    )
+                    charged_hit = est_cost if consumed_hit else 0
                 ai_credits.log_usage(
                     session,
                     user_id=bot.user_id,
@@ -1367,7 +1537,7 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
                     model_code=model.code,
                     tokens_in=est_in,
                     tokens_out=est_out,
-                    cost_tokens=est_cost if consumed_hit else 0,
+                    cost_tokens=charged_hit,
                     latency_ms=latency,
                     ok=consumed_hit,
                     error=None if consumed_hit else "额度不足，未扣费",
@@ -1387,6 +1557,19 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
             tokens_in, tokens_out, _full = data
         else:  # error
             latency = int((time.perf_counter() - started) * 1000)
+            error_text = str(data)
+            recovery_action = ""
+            result_kind, result_payload = "error", error_text
+            if is_tokendance:
+                recovery_action = await tokendance.record_recovery(
+                    session, bot.user_id, model, error_text
+                )
+                error_text = f"TokenDance[{recovery_action or 'error'}]: {error_text}"[:300]
+                if recovery_action:
+                    result_kind = "fallback"
+                    result_payload = tokendance.recovery_message(
+                        recovery_action, model_id=model.code
+                    )
             ai_credits.log_usage(
                 session,
                 user_id=bot.user_id,
@@ -1399,13 +1582,13 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
                 cost_tokens=0,
                 latency_ms=latency,
                 ok=False,
-                error=str(data),
+                error=error_text[:300],
                 asker=msg.user_openid,
                 question=content,
                 streamed=True,
                 **_kb_log_fields(knowledge),
             )
-            yield ("error", str(data))
+            yield (result_kind, result_payload)
             return
 
     raw_text = "".join(collected).strip()
@@ -1437,12 +1620,19 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
     weight = int(model.output_weight or 3)
     cost = max(1, tokens_in + tokens_out * weight)
 
-    consumed, _remaining = await ai_credits.try_consume(
-        session,
-        bot.user_id,
-        cost,
-        description=f"机器人「{bot.remark or bot.bot_name or bot.id}」流式调用 {model.name}",
-    )
+    if is_tokendance:
+        # 用户自己的 TokenDance 账户已为本次实际 tokens 付费，不再扣 QBot AI 额度
+        consumed = True
+        await tokendance.mark_success(session, bot.user_id)
+        charged_cost = 0
+    else:
+        consumed, _remaining = await ai_credits.try_consume(
+            session,
+            bot.user_id,
+            cost,
+            description=f"机器人「{bot.remark or bot.bot_name or bot.id}」流式调用 {model.name}",
+        )
+        charged_cost = cost if consumed else 0
 
     ai_credits.log_usage(
         session,
@@ -1453,7 +1643,7 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
         model_code=model.code,
         tokens_in=tokens_in,
         tokens_out=tokens_out,
-        cost_tokens=cost if consumed else 0,
+        cost_tokens=charged_cost,
         latency_ms=latency,
         ok=consumed,
         error=None if consumed else "额度不足，未扣费",
@@ -1487,16 +1677,21 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
 
 
 async def stream_preview(session: AsyncSession, bot: Any, text: str):
-    """试跑流式版：真调上游，**不扣额度、不写上下文**。"""
+    """试跑流式版：真调上游，不扣 QBot AI 额度、不写上下文；TokenDance 模式计入用户账户用量。"""
     cfg = await load_config(session, bot.id)
     if cfg is None:
         yield ("error", "这台机器人还没配置 AI 对话")
         return
 
-    model = await load_model(session, cfg.model_code)
+    try:
+        model = await _resolve_chat_model(session, bot, cfg)
+    except tokendance.TokenDanceError as exc:
+        yield ("error", str(exc))
+        return
     if model is None:
         yield ("error", "平台上没有启用的模型")
         return
+    is_tokendance = tokendance.is_tokendance_model(model)
 
     query = (text or "").strip()
     system_prompt, knowledge = await build_system_prompt(session, cfg, query)
@@ -1512,9 +1707,19 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
         if kind == "delta":
             yield event
         elif kind == "error":
-            yield event
+            error_text = str(data)
+            if is_tokendance:
+                action = await tokendance.record_recovery(
+                    session, bot.user_id, model, error_text, commit=True
+                )
+                if action:
+                    error_text = tokendance.recovery_message(action, model_id=model.code)
+            yield ("error", error_text)
             return
         else:  # done
+            if is_tokendance:
+                await tokendance.mark_success(session, bot.user_id)
+                await session.commit()
             tokens_in, tokens_out, raw_text = data
             final_text, citations = _attach_answer_sources(
                 str(raw_text).strip(),
@@ -1527,6 +1732,7 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
                 "meta",
                 {
                     "citations": citations,
+                    "provider": "tokendance" if is_tokendance else "platform",
                     **knowledge.meta(),
                 },
             )

@@ -32,6 +32,8 @@ from app.models.ai_chat import (
     AIModel,
     AIUsageLog,
     BotAIConfig,
+    TokenDanceAuthorization,
+    TokenDanceOAuthState,
 )
 from app.models.audit import BotProfileHistory, LoginLog
 from app.models.billing import (
@@ -115,4 +117,6 @@ __all__ = [
     "AIKnowledgeChunk",
     "AIKnowledgeFAQ",
     "AIAnswerFeedback",
+    "TokenDanceAuthorization",
+    "TokenDanceOAuthState",
 ]

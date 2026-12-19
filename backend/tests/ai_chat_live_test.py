@@ -101,10 +101,11 @@ async def main() -> None:
         db.add(bot)
         await db.flush()
 
-        cfg = BotAIConfig(
-            bot_id=bot.id,
-            enabled=True,
-            model_code=model.code,
+cfg = BotAIConfig(
+    bot_id=bot.id,
+    enabled=True,
+    ai_source="platform",
+    model_code=model.code,
             system_prompt="你是客服助手，回答简洁，先给结论再给要点。",
             knowledge="我们的支持渠道：群里 @ 客服、工单邮箱 support@example.com。",
             context_turns=2,

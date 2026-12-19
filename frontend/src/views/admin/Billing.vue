@@ -116,7 +116,6 @@
         <a-select v-model:value="cardForm.type" style="width: 140px">
           <a-select-option value="balance">余额卡</a-select-option>
           <a-select-option value="plan">套餐卡</a-select-option>
-          <a-select-option value="ai">AI 额度卡</a-select-option>
         </a-select>
         <template v-if="cardForm.type === 'plan'">
           <a-select v-model:value="cardForm.plan_id" placeholder="选套餐" style="width: 160px">
@@ -141,7 +140,7 @@
         <a-input-number v-model:value="cardForm.count" :min="1" :max="500" addon-before="数量" style="width: 180px" />
         <a-input-number v-model:value="cardForm.expire_days" :min="0" addon-before="有效天" style="width: 180px" />
         <a-button type="primary" :loading="generating" @click="generateCards">生成卡密</a-button>
-        <span class="muted">套餐卡：兑换后直接开通/续期；AI 额度卡：兑换后直接加 token 额度</span>
+        <span class="muted">套餐卡：兑换后直接开通/续期；AI 额度已由 TokenDance 账号连接替代，不再生成 AI 额度卡</span>
       </a-space>
 
       <a-table :columns="cardColumns" :data-source="cards" row-key="id" size="middle"
@@ -208,7 +207,6 @@
         <a-space direction="vertical" size="middle" style="width: 100%">
           <a-radio-group v-model:value="adjForm.scope" button-style="solid">
             <a-radio-button value="balance">钱包余额</a-radio-button>
-            <a-radio-button value="ai">AI 额度</a-radio-button>
             <a-radio-button value="quota">消息额度</a-radio-button>
             <a-radio-button value="account_quota">账户共享额度</a-radio-button>
           </a-radio-group>

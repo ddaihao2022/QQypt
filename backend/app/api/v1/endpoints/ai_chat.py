@@ -27,6 +27,7 @@ from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, get_current_user
+from app.core.config import settings
 from app.db.base import get_db
 from app.models.ai_chat import (
     AIAnswerFeedback,
@@ -64,6 +65,7 @@ from app.services import (
     knowledge_extract,
     knowledge_index,
     knowledge_rag,
+    tokendance,
 )
 
 logger = logging.getLogger(__name__)
@@ -133,7 +135,17 @@ async def save_bot_ai(
 ):
     bot = await _owned_bot(bot_id, user, db)
 
-    if payload.enabled:
+    values = payload.model_dump()
+    if payload.enabled and values.get("ai_source") == "tokendance":
+        auth = await tokendance.get_authorization(db, user.id)
+        if auth is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="请先在「AI 对话」连接 TokenDance 账号并完成授权，再启用 TokenDance AI",
+            )
+        if not (values.get("model_code") or "").strip():
+            values["model_code"] = settings.TOKENDANCE_DEFAULT_MODEL
+    elif payload.enabled:
         has_model = (
             await db.execute(
                 select(AIModel.id)
@@ -155,7 +167,7 @@ async def save_bot_ai(
         cfg = BotAIConfig(bot_id=bot.id)
         db.add(cfg)
 
-    for key, value in payload.model_dump().items():
+    for key, value in values.items():
         setattr(cfg, key, value)
 
     await db.commit()
@@ -894,6 +906,7 @@ async def get_overview(
                 "online": b.callback_verified or b.ws_status == "online",
                 "enabled": bool(cfg.enabled) if cfg else False,
                 "model_code": (cfg.model_code if cfg else None),
+                "ai_source": (cfg.ai_source if cfg else "tokendance"),
                 "context_turns": int(cfg.context_turns) if cfg else 0,
                 "month_cost": cost,
                 "month_calls": calls,
@@ -928,6 +941,9 @@ async def list_packs(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    # 旧 QBot AI 额度包购买已由 TokenDance 替代，默认不再售卖；历史余额/流水保留只读
+    if not settings.AI_CREDIT_PURCHASE_ENABLED:
+        return []
     rows = (
         await db.execute(
             select(AICreditPack)
@@ -978,6 +994,12 @@ async def buy_pack(
     那条路径会显式扣一次余额并履约，不会和网关回调重复扣。
     """
     from app.api.v1.endpoints.billing import _ask_gateway, _mark_paid_and_fulfill
+
+    if not settings.AI_CREDIT_PURCHASE_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="QBot AI 额度包购买已停用。请在「AI 对话」连接 TokenDance，使用自己的 TokenDance 账户按量计费。",
+        )
 
     pack = await db.get(AICreditPack, pack_id)
     if pack is None or not pack.enabled:

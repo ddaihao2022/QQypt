@@ -26,6 +26,8 @@ class AIBotConfigIn(BaseModel):
     #: 回答是否输出参考资料（正文 [S#] 标注 + 文末脚注）。默认开，
     #: 关闭后仍会使用知识库回答，只是不把来源标注展示给用户。
     citation_enabled: bool = True
+    #: AI 服务来源：默认 TokenDance（用户自己的 OAuth 授权）；platform 为历史兼容路径
+    ai_source: Literal["platform", "tokendance"] = "tokendance"
 
     #: 生效场景，逗号分隔
     scenes: str = Field("group,c2c", max_length=32)
@@ -72,6 +74,10 @@ class AITestOut(BaseModel):
     kb_hit: bool = False
     rerank_used: bool = False
     retrieval_ms: int = 0
+    #: AI 服务来源：tokendance（默认，用户自己的 TokenDance 账户按量计费）/ platform（旧平台路径）
+    provider: str = "tokendance"
+    #: TokenDance 调用失败时的恢复动作：top_up_balance / reauthorize_api_key / api_key_quota
+    recovery_action: str = ""
 
 
 class AIModelOut(BaseModel):

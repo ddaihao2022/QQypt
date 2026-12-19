@@ -169,6 +169,7 @@ async def main() -> None:
         cfg = BotAIConfig(
             bot_id=bot.id,
             enabled=True,
+            ai_source="platform",
             model_code=model_codes[1],
             system_prompt="你是客服助手",
             knowledge_enabled=True,

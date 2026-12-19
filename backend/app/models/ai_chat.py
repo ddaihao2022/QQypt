@@ -359,6 +359,9 @@ class BotAIConfig(Base):
     enabled = Column(Boolean, default=False, nullable=False)
     #: 引用 ``ai_models.code``；为空时用第一台启用的模型
     model_code = Column(String(40), nullable=True)
+    #: AI 服务来源：tokendance（默认，用户自己的 TokenDance OAuth 授权按量计费）
+    #: 或 platform（旧平台自有模型路径，仅保留给历史/内部兼容，不再在界面售卖额度）。
+    ai_source = Column(String(16), default="tokendance", nullable=False)
 
     #: 人设 / 系统提示词
     system_prompt = Column(Text, nullable=True)
@@ -403,3 +406,52 @@ class BotAIConfig(Base):
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class TokenDanceAuthorization(Base):
+    """用户通过 OAuth 式 PKCE 授权给本产品的 TokenDance API Key。
+
+    一个 QBot 用户一行；key 用平台主密钥 AES-GCM 加密存储，接口永远只回脱敏 hint。
+    模型调用使用该用户的 TokenDance 账户余额，不再扣 QBot AI 额度。
+    recovery_action 缓存最近一次上游 ``TokenDance-Recovery-Action``，
+    用于在控制台引导充值/重新授权/等待周期额度。
+    """
+
+    __tablename__ = "tokendance_authorizations"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_tokendance_auth_user"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    api_key_encrypted = Column(Text, nullable=False)
+    #: 仅首尾脱敏提示（如 abcd********wxyz），不存明文
+    key_masked = Column(String(32), default="", nullable=False)
+    #: connected / authorization_lost 等可读状态；是否需处理主要由 recovery_action 决定
+    status = Column(String(24), default="connected", nullable=False)
+    #: top_up_balance / reauthorize_api_key / api_key_quota / 空串（正常）
+    recovery_action = Column(String(32), default="", nullable=False)
+    recovery_detail = Column(String(300), default="", nullable=False)
+    #: 授权时使用的应用归因 App URL（与请求头 X-App-URL 保持一致）
+    app_url = Column(String(300), default="", nullable=False)
+    authorized_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    last_used_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class TokenDanceOAuthState(Base):
+    """OAuth PKCE 一次性 state 与加密的 code_verifier（10 分钟有效，用完即删）。"""
+
+    __tablename__ = "tokendance_oauth_states"
+
+    id = Column(Integer, primary_key=True, index=True)
+    state_hash = Column(String(64), unique=True, nullable=False, index=True)
+    user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    code_verifier_encrypted = Column(Text, nullable=False)
+    callback_url = Column(String(500), nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

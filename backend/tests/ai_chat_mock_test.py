@@ -151,6 +151,7 @@ async def main() -> None:
         cfg = BotAIConfig(
             bot_id=bot.id,
             enabled=True,
+            ai_source="platform",
             model_code=model.code,
             system_prompt="你是测试助手",
             knowledge="营业时间 9:00-18:00",

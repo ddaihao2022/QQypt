@@ -26,7 +26,7 @@
         <ThunderboltOutlined />
         <span>AI 对话</span>
       </template>
-      <a-menu-item key="/ai">对话概览</a-menu-item>
+      <a-menu-item key="/ai">TokenDance 与对话</a-menu-item>
       <a-menu-item key="/ai/knowledge">知识库</a-menu-item>
       <a-menu-item key="/ai/knowledge/report">知识报表</a-menu-item>
     </a-sub-menu>
@@ -39,7 +39,6 @@
       <a-menu-item key="/billing/plans">套餐与续费</a-menu-item>
       <a-menu-item key="/billing">钱包与充值</a-menu-item>
       <a-menu-item key="/billing/store">商城</a-menu-item>
-      <a-menu-item key="/billing/ai">AI 额度</a-menu-item>
       <a-menu-item key="/agent">代理中心</a-menu-item>
     </a-sub-menu>
 

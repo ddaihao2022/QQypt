@@ -103,8 +103,8 @@ const routes = [
       {
         path: 'billing/ai',
         name: 'AIQuota',
-        component: () => import('@/views/billing/AIQuota.vue'),
-        meta: { menu: '/billing/ai' },
+        // AI 额度购买已由 TokenDance OAuth 账号连接替代；旧书签回到 AI 总览
+        redirect: '/ai',
       },
       {
         path: 'agent',

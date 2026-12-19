@@ -2,32 +2,53 @@
   <div class="bot-ai">
     <PageHeader
       title="AI 对话"
-      subtitle="打开开关后，群里 @ 机器人、或私聊它，就会用平台模型自动回复；按 token 扣额度，不占消息套餐额度"
+      subtitle="打开开关后，群里 @ 机器人、或私聊它，就会用 TokenDance 模型自动回复；由你的 TokenDance 账户按量计费，不扣 QBot AI 额度与消息套餐"
     />
 
     <a-spin :spinning="loading">
       <a-alert
-        v-if="creditBalance <= 0"
+        v-if="!tdStatus.connected"
         type="warning"
         show-icon
         class="credit-alert"
-        message="AI 额度不足"
-        description="当前余额为 0，机器人不会回复。额度是按 token 消耗的预付额度，和消息条数套餐是两回事。"
+        message="尚未连接 TokenDance 账号"
+        description="机器人 AI 已改为使用你自己的 TokenDance 账户按量计费；旧 QBot AI 额度包已停售。请先连接 TokenDance，再回来保存/试跑。"
       >
         <template #action>
-          <a-button size="small" type="primary" @click="goBuy">去购买额度</a-button>
+          <a-button size="small" type="primary" @click="goTokenDance">连接 TokenDance</a-button>
+        </template>
+      </a-alert>
+      <a-alert
+        v-else-if="tdStatus.recovery_action"
+        :type="tdStatus.recovery_action === 'top_up_balance' ? 'warning' : 'error'"
+        show-icon
+        class="credit-alert"
+        :message="tdStatus.recovery_message || 'TokenDance 授权需要处理'"
+      >
+        <template #action>
+          <a-button size="small" type="primary" @click="goTokenDance">去处理</a-button>
         </template>
       </a-alert>
 
       <a-card :bordered="false" class="section">
         <div class="balance-row">
           <div>
-            <div class="balance-label">当前 AI 额度</div>
-            <div class="balance-value">{{ formatTokens(creditBalance) }} <span>token</span></div>
+            <div class="balance-label">AI 服务</div>
+            <div class="td-service-line">
+              <span class="td-service-name">TokenDance</span>
+              <a-tag v-if="tdStatus.connected" :color="tdStatus.recovery_action ? 'orange' : 'green'">
+                {{ tdStatus.recovery_action ? '需处理' : '已连接' }}
+              </a-tag>
+              <a-tag v-else color="default">未连接</a-tag>
+              <span class="hint">
+                {{ tdStatus.connected
+                  ? `已授权 Key ${tdStatus.key_hint || ''} · 按你的 TokenDance 账户用量计费`
+                  : '旧 QBot AI 额度包已停用，无需再购买额度' }}
+              </span>
+            </div>
           </div>
           <a-space>
-            <a-button @click="goBuy">购买额度</a-button>
-            <a-button @click="goUsage">用量明细</a-button>
+            <a-button @click="goTokenDance">{{ tdStatus.connected ? '管理 TokenDance 连接' : '连接 TokenDance' }}</a-button>
           </a-space>
         </div>
       </a-card>
@@ -37,22 +58,34 @@
           <a-form-item label="启用 AI 对话">
             <a-switch v-model:checked="form.enabled" />
             <span class="hint">
-              开启后优先级高于插件。如果你已经装了聊天类插件，建议先卸载，否则会重复消耗额度。
+              开启后优先级高于插件。如果你已经装了聊天类插件，建议先卸载，否则会重复消耗 TokenDance 用量。
             </span>
           </a-form-item>
 
-          <a-form-item label="模型">
+          <a-form-item label="TokenDance 模型">
             <a-select
               v-model:value="form.model_code"
-              placeholder="选择模型"
-              style="max-width: 320px"
-              allow-clear
+              placeholder="选择 TokenDance 模型"
+              style="max-width: 360px"
+              show-search
+              :loading="tdModelsLoading"
+              :disabled="!tdStatus.connected"
+              option-filter-prop="label"
             >
-              <a-select-option v-for="m in models" :key="m.code" :value="m.code">
-                {{ m.name }}
+              <a-select-option
+                v-for="m in tdModels"
+                :key="m.id"
+                :value="m.id"
+                :label="`${m.name} ${m.id}`"
+              >
+                {{ m.name }} <span class="option-id">（{{ m.id }}）</span>
               </a-select-option>
             </a-select>
-            <span class="hint">不选就用平台第一个启用的模型。</span>
+            <span class="hint">
+              {{ tdStatus.connected
+                ? `目录来自 TokenDance ${tdModelsSource === 'live' ? '实时模型列表' : '兜底列表'}，默认 ${tdDefaultModel}；模型调用由你的 TokenDance 账户按量计费。`
+                : '请先到「AI 对话」连接 TokenDance；连接后这里会加载可用模型。' }}
+            </span>
           </a-form-item>
 
           <a-form-item label="角色设定">
@@ -290,7 +323,7 @@
       <a-card :bordered="false" class="section" ref="testCard">
         <template #title>试跑</template>
         <template #extra>
-          <span class="hint">不扣额度，每分钟最多 5 次</span>
+            <span class="hint">试跑会真实调用 TokenDance 模型并计入你的 TokenDance 账户用量，每分钟最多 5 次</span>
         </template>
 
         <a-space direction="vertical" style="width: 100%" :size="12">
@@ -330,9 +363,15 @@
                 <span class="hint">{{ kbRunSummary(testResult) }}</span>
               </template>
             </a-descriptions-item>
-            <a-descriptions-item label="折合消耗" :span="2">
-              {{ testResult.cost_tokens }} token
-              <span class="hint">（正式调用会扣这么多）</span>
+            <a-descriptions-item label="计费" :span="2">
+              <template v-if="testResult.provider === 'platform'">
+                {{ testResult.cost_tokens }} token
+                <span class="hint">（旧平台路径：正式调用会扣这么多）</span>
+              </template>
+              <template v-else>
+                由你的 TokenDance 账户按量计费
+                <span class="hint">不扣 QBot AI 额度；本次实际 usage 见上方输入/输出 token</span>
+              </template>
             </a-descriptions-item>
           </a-descriptions>
 
@@ -416,7 +455,7 @@ import {
 import PageHeader from '@/components/PageHeader.vue'
 import { detailText } from '@/api'
 import { useAuthStore } from '@/stores/auth'
-import { aiChatApi, formatTokens } from '@/api/aiChat'
+import { aiChatApi } from '@/api/aiChat'
 
 const route = useRoute()
 const router = useRouter()
@@ -428,8 +467,17 @@ const saving = ref(false)
 const testing = ref(false)
 const streaming = ref(false)
 const streamText = ref('')
-const models = ref([])
-const creditBalance = ref(0)
+const tdModels = ref([])
+const tdModelsLoading = ref(false)
+const tdModelsSource = ref('')
+const tdDefaultModel = ref('deepseek-v4.1-flash')
+const tdStatus = reactive({
+  connected: false,
+  status: 'disconnected',
+  recovery_action: null,
+  recovery_message: '',
+  key_hint: '',
+})
 const testInput = ref('')
 const testResult = ref(null)
 const testCard = ref(null)
@@ -559,7 +607,7 @@ function toggleKnowledge(checked) {
       h(
         'p',
         { style: 'margin:0 0 10px' },
-        '开启后，每一轮对话都会把知识库内容（全量拼接时是全部启用资料，混合检索时是命中的几段）一并发给模型，额度消耗会明显高于不启用知识库。'
+        '开启后，每一轮对话都会把知识库内容（全量拼接时是全部启用资料，混合检索时是命中的几段）一并发给模型，TokenDance 账户的 token 用量会明显高于不启用知识库。'
       ),
       h('p', { style: 'margin:0 0 10px;color:#f59e0b;font-weight:600' }, modeText),
       h(
@@ -577,6 +625,7 @@ function toggleKnowledge(checked) {
 
 const form = reactive({
   enabled: false,
+  ai_source: 'tokendance',
   model_code: undefined,
   system_prompt: '',
   knowledge: '',
@@ -606,16 +655,35 @@ const sceneList = computed({
 async function load() {
   loading.value = true
   try {
-    const [cfgResp, modelResp, personaResp] = await Promise.all([
+    const [cfgResp, tdResp, tdModelsResp, personaResp] = await Promise.all([
       aiChatApi.getConfig(botId),
-      aiChatApi.models(),
+      aiChatApi.tokendanceStatus().catch(() => null),
+      aiChatApi.tokendanceModels().catch(() => null),
       aiChatApi.personas(),
     ])
     Object.assign(form, cfgResp.data)
+    // 产品已用 TokenDance 替代 QBot AI 额度：控制台保存时统一走 TokenDance
+    form.ai_source = 'tokendance'
     // 旧后端/旧配置没有该字段时按开启处理，保持原有引用行为
     form.citation_enabled = cfgResp.data?.citation_enabled !== false
-    creditBalance.value = cfgResp.data.credit_balance || 0
-    models.value = modelResp.data || []
+    const st = tdResp?.data || {}
+    Object.assign(tdStatus, {
+      connected: !!st.connected,
+      status: st.status || 'disconnected',
+      recovery_action: st.recovery_action || null,
+      recovery_message: st.recovery_message || '',
+      key_hint: st.key_hint || '',
+    })
+    tdModels.value = tdModelsResp?.data?.items || []
+    tdModelsSource.value = tdModelsResp?.data?.source || ''
+    tdDefaultModel.value = tdModelsResp?.data?.default_model || 'deepseek-v4.1-flash'
+    tdModelsLoading.value = false
+    if (!tdModels.value.some((m) => m.id === form.model_code)) {
+      form.model_code =
+        tdModels.value.find((m) => m.id === tdDefaultModel.value)?.id ||
+        tdModels.value[0]?.id ||
+        tdDefaultModel.value
+    }
     personas.value = personaResp.data || []
   } finally {
     loading.value = false
@@ -715,6 +783,7 @@ async function save() {
   try {
     const resp = await aiChatApi.saveConfig(botId, {
       enabled: form.enabled,
+      ai_source: 'tokendance',
       model_code: form.model_code || null,
       system_prompt: form.system_prompt,
       knowledge: form.knowledge,
@@ -733,7 +802,6 @@ async function save() {
       per_bot_minute: form.per_bot_minute,
       max_input_chars: form.max_input_chars,
     })
-    creditBalance.value = resp.data.credit_balance || creditBalance.value
     message.success(form.enabled ? '已保存，机器人现在会用 AI 回复了' : '已保存，AI 对话已关闭')
   } finally {
     saving.value = false
@@ -823,6 +891,7 @@ async function runStreamTest() {
             kb_chunks: evt.kb_chunks ?? (Array.isArray(evt.citations) ? evt.citations.length : 0),
             rerank_used: !!evt.rerank_used,
             retrieval_ms: evt.retrieval_ms ?? 0,
+            provider: evt.provider || 'tokendance',
           }
         } else if (evt.type === 'done') {
           // 结束后交给上面的统计表 + 正文块显示，避免两处重复
@@ -833,9 +902,13 @@ async function runStreamTest() {
             error: '',
             model: '',
             model_code: '',
+            provider: meta.provider || 'tokendance',
             tokens_in: evt.tokens_in || 0,
             tokens_out: evt.tokens_out || 0,
-            cost_tokens: (evt.tokens_in || 0) + (evt.tokens_out || 0) * 3,
+            cost_tokens:
+              (meta.provider || 'tokendance') === 'platform'
+                ? (evt.tokens_in || 0) + (evt.tokens_out || 0) * 3
+                : 0,
             latency_ms: 0,
             system_prompt: '',
             citations: Array.isArray(meta.citations) ? meta.citations : [],
@@ -858,8 +931,7 @@ async function runStreamTest() {
   }
 }
 
-const goBuy = () => router?.push('/billing/ai')
-const goUsage = () => router?.push({ path: '/billing/ai', query: { tab: 'logs' } })
+const goTokenDance = () => router?.push('/ai')
 
 onMounted(load)
 </script>
@@ -886,6 +958,25 @@ onMounted(load)
   font-size: 13px;
   color: var(--brand-text-secondary);
   margin-bottom: 4px;
+}
+.td-service-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 34px;
+}
+.td-service-name {
+  font-size: 21px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.td-service-line .hint {
+  margin-left: 2px;
+}
+.option-id {
+  color: var(--brand-text-secondary);
+  font-size: 12px;
 }
 .balance-value {
   font-size: 28px;

@@ -203,6 +203,24 @@ class Settings(BaseSettings):
     #: 机器人配置、文件启停/内容、索引、FAQ 变化会自动改变缓存键失效。
     AI_ANSWER_CACHE_TTL_SECONDS: int = 600
     AI_ANSWER_CACHE_MAX_ENTRIES: int = 512
+    # ---- TokenDance 统一接入（替代 QBot AI 额度购买）----
+    # 产品通过 OAuth 式 PKCE 授权代用户持有 TokenDance API Key，密钥只在服务端加密存储。
+    TOKENDANCE_GATEWAY_BASE_URL: str = "https://tokendance.space/gateway/v1"
+    TOKENDANCE_AUTH_URL: str = "https://tokendance.space/auth"
+    TOKENDANCE_EXCHANGE_URL: str = "https://tokendance.space/portal/api/v1/auth/keys"
+    TOKENDANCE_APP_URL: str = "https://qqbot.sparkmaker.online/"
+    TOKENDANCE_APP_NAME: str = "QBOT"
+    TOKENDANCE_APPLICATION_ID: str = "01MA6XV8AX8Z2AAK4AVARVVCFR"
+    #: 空则用 PUBLIC_BASE_URL + /api/v1/ai/tokendance/callback；线上必须 HTTPS
+    TOKENDANCE_CALLBACK_URL: str = ""
+    TOKENDANCE_DEFAULT_MODEL: str = "deepseek-v4.1-flash"
+    TOKENDANCE_TIMEOUT_SECONDS: int = 60
+    TOKENDANCE_OAUTH_STATE_TTL_SECONDS: int = 600
+    #: 可选：应用成员账号的 TokenDance Key，用于查询实时分润价目；
+    #: 留空时价目接口使用当前已连接用户的 Key（需该账号有成员权限）
+    TOKENDANCE_MEMBER_API_KEY: str = ""
+    #: QBot 旧 AI 额度包购买已由 TokenDance 替代；保留历史余额/流水只读，不再售卖或扣减
+    AI_CREDIT_PURCHASE_ENABLED: bool = False
 
     # ---- 知识库检索规模化阈值 ----
     # 现在向量存 JSON、检索时在进程内算余弦；几千个分块的耗时是毫秒级。

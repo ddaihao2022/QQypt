@@ -70,6 +70,7 @@ async def main() -> None:
         cfg = BotAIConfig(
             bot_id=bot.id,
             enabled=True,
+            ai_source="platform",
             model_code=model.code,
             system_prompt="你是客服助手，回答用三句话。",
             context_turns=0,

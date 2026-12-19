@@ -194,7 +194,7 @@ async def run_cases(db, user: User, bot: Bot) -> None:
     result = await ai_gateway.answer(db, bot, make_msg(bot.id))
     check("没有配置 → 不处理", result is None)
 
-    cfg = BotAIConfig(bot_id=bot.id, enabled=False, model_code="deepseek-chat")
+    cfg = BotAIConfig(bot_id=bot.id, enabled=False, ai_source="platform", model_code="deepseek-chat")
     db.add(cfg)
     await db.flush()
     result = await ai_gateway.answer(db, bot, make_msg(bot.id))
