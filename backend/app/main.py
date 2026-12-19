@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.db.base import engine, init_db
 from app.db.migrate import run_migrations
 from app.services.plugin_runtime import shutdown_all as shutdown_plugins
+from app.services.http_pool import close_http_client
 from app.services.qq_api import shutdown_http
 from app.services.qq_gateway import manager as gateway_manager
 from app.services.retention import start_retention, stop_retention
@@ -85,6 +86,7 @@ async def lifespan(app: FastAPI):
     await gateway_manager.stop_all()
     await shutdown_plugins()
     await shutdown_http()
+    await close_http_client()
 
 
 app = FastAPI(

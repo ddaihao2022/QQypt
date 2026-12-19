@@ -19,13 +19,12 @@ import logging
 from collections.abc import Hashable, Sequence
 from typing import Any
 
-import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.crypto import decrypt_secret
 from app.models.ai_chat import AIModel
+from app.services.http_pool import get_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -102,11 +101,12 @@ async def rerank(
     }
 
     try:
-        async with httpx.AsyncClient(
+        resp = await get_http_client().post(
+            url,
+            json=payload,
+            headers=headers,
             timeout=float(model.timeout_seconds or 15),
-            trust_env=settings.HTTP_TRUST_ENV,
-        ) as client:
-            resp = await client.post(url, json=payload, headers=headers)
+        )
     except Exception as exc:  # noqa: BLE001 - 重排是增强项，失败只降级
         logger.warning("rerank 调用失败（%s）：%s", model.code, exc)
         return None

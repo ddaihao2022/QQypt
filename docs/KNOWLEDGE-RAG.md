@@ -74,13 +74,15 @@ Authorization: Bearer <解密后的 key>
   "model": "<upstream_model>",
   "query": "<用户问题>",
   "documents": ["候选1原文", "候选2原文", ...],
-  "top_n": 5
+  "top_n": 3
 }
 → {"results":[{"index":2,"relevance_score":0.93}, ...]}
 ```
 
 - 兼容响应包裹 `results` 或 `data`；校验 `index` 不越界、不重复，按 `relevance_score` 降序。
-- 重排只改变顺序，最终仍截到 `TOP_K=5`，并**按新顺序重新编号** `[S1]…`。
+- **精排成功后只保留前 3 条高置信证据**（`RERANK_FINAL_K=3`），并按新顺序重新编号 `[S1]…`。
+  交叉编码器已逐条按问题打分，前 3 条通常覆盖答案；少发低分块既减少 prompt token，也降低
+  无关资料对模型的干扰。没有精排/精排失败时保留 RRF 的 `TOP_K=5`，不牺牲无精排场景的召回。
 - 没配模型、超时、返回非 JSON、结果为空/非法 → 保留 RRF 顺序，问答照常；只有真实重排成功
   时 `ai_usage_logs.rerank_used` 才是 `TRUE`。
 - **不拿对话模型自评当 rerank**：慢、额外烧 token，还会把重排成本藏进问答账单。
@@ -100,6 +102,22 @@ VALUES
 
 未配置时 RRF 已经是可用排序，配置后无需改代码；`GET /api/v1/bots/{id}/ai/knowledge/index/status`
 的 `rerank_available` 告诉页面当前是否启用精排。
+
+### 4. 响应速度与 Token 成本优化
+
+在不更换上游对话模型、不降低知识库覆盖的前提下，做了以下通用优化：
+
+| 优化 | 作用 | 配置/位置 |
+|---|---|---|
+| 精排后最多 3 条证据 | 5 条上下文降到 3 条高置信资料：少输入、少噪音、更准 | `knowledge_rag.RERANK_FINAL_K=3` |
+| 多轮历史字符预算 | `context_turns` 只限轮数，挡不住一条超长旧回答把输入撑到上万 token；现在历史所有消息合计不超过 2000 字、单条不超过 600 字，从最新完整问答对开始保留；短对话不受影响 | `AI_HISTORY_CHAR_BUDGET=2000`、`AI_HISTORY_MESSAGE_CHARS=600`；设 0 可关闭对应限制 |
+| 纯寒暄跳过检索 | 「你好/谢谢/哈哈/好的」等整句寒暄不调用查询向量化与精排、不注入知识上下文；带问题的句子（「你好，套餐多少钱」）不误伤 | `knowledge_rag.is_smalltalk` |
+| 查询向量 TTL/LRU 缓存 | 同模型同问题的向量在 10 分钟内复用（最多 512 条），第二次问答省一次 embedding 网络往返；不同问题/模型不会误用 | `knowledge_embedding.QUERY_CACHE_TTL=600`、`QUERY_CACHE_MAX=512` |
+| 上游 HTTP 长连接复用 | 对话（含流式）、查询向量化、rerank 共用一个 `httpx.AsyncClient`，复用 TLS 连接，不再每次请求重新握手；每次请求仍带各自模型超时 | `services/http_pool.py` |
+
+说明：实测延迟的绝大部分来自上游推理模型本身的排队与思考时间，输入/上下文越短通常首 token 越快；
+但单次延迟会随上游波动。优化目标看多日 p50/p95 与平均输入 token，而不是拿一次偶然快慢下结论。
+不建议通过把 `max_tokens` 压得很低来省 token（推理模型的思考也占输出预算，容易把正文挤空）。
 
 ---
 
@@ -354,6 +372,7 @@ cd backend
 export PYTHONUTF8=1                 # Windows PowerShell: $env:PYTHONUTF8='1'
 python tests/ai_hybrid_rag_test.py  # 78 项：RRF/rerank/表格切块/引用/撤回/增量/阈值/报表端点
 python tests/ai_citation_toggle_test.py  # 38 项：输出参考资料开关（配置/非流式/流式/历史/日志）
+python tests/ai_perf_opt_test.py    # 37 项：精排取 3 条/历史预算/寒暄短路/查询缓存/HTTP 连接池
 python tests/ai_ingest_test.py      # 表格保留 + FAQ 自动生成/增量
 python tests/ai_quality_report_test.py
 python tests/ai_knowledge_test.py

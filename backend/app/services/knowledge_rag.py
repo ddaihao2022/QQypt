@@ -42,8 +42,12 @@ FALLBACK_FULL_LIMIT = 30_000
 RECALL_K = 20
 #: RRF 的平滑常数：排名第 r 的一路贡献 1/(RRF_K + r)。60 是经典默认值
 RRF_K = 60
-#: RRF 后送给 rerank 的候选数量上限；重排后再截到 TOP_K
+#: RRF 后送给 rerank 的候选数量上限；重排后只保留置信度最高的少量证据
 RERANK_CANDIDATES = 12
+#: rerank 成功时最终只取前 3 条：交叉编码器已按问题逐条打分，前 3 条通常覆盖答案，
+#: 多出来的低分块只会增加 prompt token、稀释注意力并诱发「多引用无关来源」。
+#: 没配 rerank 或调用失败时仍保留 RRF 的 TOP_K（5），不牺牲无精排场景的召回。
+RERANK_FINAL_K = 3
 #: 来源快照里摘录的最大字数，够核对上下文又不撑爆日志
 MAX_QUOTE_CHARS = 200
 #: 模型没有在正文里写 [S1] 时，脚注最多列多少条已提供资料
@@ -71,6 +75,24 @@ QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "失败": ("报错", "错误", "异常"),
     "多少钱一个月": ("价格", "套餐", "月付"),
 }
+
+#: 纯寒暄/客套，不需要查知识库：只做严格整句匹配（或很短的重复语气词变体），
+#: 避免误伤「你好，套餐多少钱」「谢谢，退款怎么申请」这类带真实问题的句子。
+_SMALLTALK_EXACT = frozenset(
+    {
+        "你好", "您好", "嗨", "哈喽", "hello", "hi", "hey", "在吗", "在不在",
+        "在嘛", "早上好", "上午好", "中午好", "下午好", "晚上好", "早安", "晚安",
+        "午安", "谢谢", "谢谢你", "谢谢啦", "感谢", "感谢你", "多谢", "谢啦",
+        "好的", "好", "好滴", "好嘞", "嗯", "嗯嗯", "哦", "哦哦", "ok", "okay",
+        "收到", "明白", "明白了", "知道了", "懂了", "哈哈", "呵呵", "嘿嘿",
+        "嘻嘻", "拜拜", "再见", "回头见", "辛苦了", "没事", "没关系", "不客气",
+        "厉害", "棒",
+    }
+)
+_SMALLTALK_PUNCT = re.compile(r"[\s\u3000，。！？!?、,.~～…·:：;；\"'“”‘’()（）]+")
+_SMALLTALK_FILLER = re.compile(
+    r"(哈哈|呵呵|嘿嘿|嘻嘻|嗯嗯|哦哦|好的|谢谢|感谢|辛苦|你|您|了|的|呀|啦|呢|吧|啊|哦|嗯|哈|呵|嘿|好)+"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -385,6 +407,17 @@ def expand_query(query: str) -> set[str]:
     return tokens
 
 
+def is_smalltalk(query: str) -> bool:
+    """整句是否只是寒暄/道谢/语气词，不含需要知识库回答的实质问题。"""
+    text = _SMALLTALK_PUNCT.sub("", (query or "").lower())
+    if not text:
+        return False
+    if text in _SMALLTALK_EXACT:
+        return True
+    # 「哈哈哈哈」「好滴好滴」「谢谢你啦」等短变体：要求整句只能由语气/客套词组成
+    return len(text) <= 12 and _SMALLTALK_FILLER.fullmatch(text) is not None
+
+
 def rank_scored(
     query: str, chunks: list[tuple[int, str, int]], top_k: int = TOP_K
 ) -> list[tuple[int, float]]:
@@ -663,8 +696,10 @@ async def retrieve_context(
     rerank_used = False
     try:
         candidate_pairs = [(key, details[key].text) for key in ordered_keys]
+        # 精排成功后只需要前几条高置信证据，少取几条也能降低精排输出与后续 prompt
+        rerank_limit = min(max(0, top_k), RERANK_FINAL_K)
         reranked_keys, rerank_used = await knowledge_rerank.rerank_keys(
-            session, query, candidate_pairs, top_k=top_k
+            session, query, candidate_pairs, top_k=rerank_limit
         )
         valid_reranked = [key for key in reranked_keys if key in details]
         if rerank_used and valid_reranked:
@@ -676,7 +711,9 @@ async def retrieve_context(
         logger.warning("rerank 失败，退回 RRF 顺序：%s", exc)
         rerank_used = False
 
-    picked = [details[key] for key in ordered_keys[: max(0, top_k)]]
+    # 精排成功取少量高置信证据；未精排/降级时保留 RRF 的 top_k，召回不打折
+    final_k = min(max(0, top_k), RERANK_FINAL_K) if rerank_used else max(0, top_k)
+    picked = [details[key] for key in ordered_keys[:final_k]]
     context = _with_ids(picked)
     context.latency_ms = int((time.perf_counter() - started) * 1000)
     context.rerank_used = bool(rerank_used)

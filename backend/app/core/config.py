@@ -192,6 +192,11 @@ class Settings(BaseSettings):
     AI_TIMEOUT_SECONDS: int = 60
     #: 归还额度：上游失败时是否把预扣的额度退回去（默认开）
     AI_REFUND_ON_FAIL: bool = True
+    #: 多轮上下文的总字符预算与单条上限。轮数（context_turns）只能限制「几轮」，
+    #: 不能阻止一条很长回答把输入 token 撑到一万多；按字符预算裁剪后只保留最近的
+    #: 完整问答对，长回答从尾部截断，既省 token 也降低长上下文带来的跑偏。
+    AI_HISTORY_CHAR_BUDGET: int = 2000
+    AI_HISTORY_MESSAGE_CHARS: int = 600
 
     # ---- 知识库检索规模化阈值 ----
     # 现在向量存 JSON、检索时在进程内算余弦；几千个分块的耗时是毫秒级。

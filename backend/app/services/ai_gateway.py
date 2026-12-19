@@ -25,7 +25,6 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Any
 
-import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +33,7 @@ from app.core.crypto import decrypt_secret
 from app.core.events import is_replyable
 from app.models.ai_chat import AIModel, AIUsageLog, BotAIConfig
 from app.services import ai_credits
+from app.services.http_pool import get_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +116,13 @@ def reset_runtime_state() -> None:
     """清空进程内的频控与上下文（测试用）。"""
     _RATE.clear()
     _HISTORY.clear()
+    # 查询向量缓存与频控/上下文一样是进程内状态，重置运行时一并清掉
+    try:
+        from app.services import knowledge_embedding
+
+        knowledge_embedding.clear_query_cache()
+    except Exception:  # noqa: BLE001 - 清理缓存失败不影响主流程
+        pass
 
 
 def _too_fast(bot_id: int, limit_per_minute: int) -> bool:
@@ -135,6 +142,45 @@ def _hkey(bot_id: int, scene: str, openid: str | None) -> str:
     return f"{bot_id}:{scene}:{openid or ''}"
 
 
+def _fit_history_budget(
+    messages: list[dict], max_chars: int, max_message_chars: int
+) -> list[dict]:
+    """按总字符预算裁剪历史，从最新消息往前保留完整轮次。
+
+    只带轮数限制不够：一条很长的旧回答就能让后续每次请求多出上万 token。
+    这里先限制每条长度（避免一条超长回答挤掉所有轮次），再限制总字符数；
+    预算耗尽时丢掉更老的消息，若开头剩下孤立的 assistant 也丢掉，保持 user 起始。
+    """
+    def _clip(message: dict) -> dict:
+        content = str(message.get("content") or "")
+        if max_message_chars > 0 and len(content) > max_message_chars:
+            content = content[:max_message_chars].rstrip() + "…"
+        return {"role": message.get("role") or "user", "content": content}
+
+    if max_chars <= 0:
+        return [_clip(message) for message in messages]
+
+    kept_rev: list[dict] = []
+    used = 0
+    for message in reversed(messages):
+        item = _clip(message)
+        content = item["content"]
+        if used + len(content) > max_chars:
+            remaining = max_chars - used
+            # 最新一条本身超预算时截断它；更老的条目则直接停手，不再截半句
+            if not kept_rev and remaining > 1:
+                item["content"] = content[: remaining - 1].rstrip() + "…"
+                kept_rev.append(item)
+            break
+        kept_rev.append(item)
+        used += len(content)
+
+    history = list(reversed(kept_rev))
+    while history and history[0].get("role") != "user":
+        history.pop(0)
+    return history
+
+
 def _history_of(key: str, turns: int) -> list[dict]:
     if turns <= 0:
         return []
@@ -146,7 +192,11 @@ def _history_of(key: str, turns: int) -> list[dict]:
         _HISTORY.pop(key, None)
         return []
     _HISTORY.move_to_end(key)
-    return messages[-(turns * 2):]
+    return _fit_history_budget(
+        messages[-(turns * 2):],
+        int(settings.AI_HISTORY_CHAR_BUDGET or 0),
+        int(settings.AI_HISTORY_MESSAGE_CHARS or 0),
+    )
 
 
 def _remember(key: str, question: str, answer: str, turns: int) -> None:
@@ -291,8 +341,9 @@ async def build_system_prompt(
     context = KnowledgeContext()
     if getattr(cfg, "knowledge_enabled", False):
         total = await knowledge_rag.total_chars(session, cfg.bot_id)
-        if total <= 0:
-            # 开关打开了，但一份启用的文件都没有：不拼资料，也不记为命中
+        if total <= 0 or (query and knowledge_rag.is_smalltalk(query)):
+            # 没有启用文件，或只是「你好/谢谢/哈哈」这类寒暄：
+            # 不拼资料、不调用查询向量化/精排，省下整段知识上下文与检索延迟。
             context = KnowledgeContext(mode="off")
         elif total <= knowledge_rag.FULL_INJECT_LIMIT:
             context = await knowledge_rag.build_full_context(session, cfg.bot_id)
@@ -516,11 +567,13 @@ async def _complete(
     }
 
     try:
-        async with httpx.AsyncClient(
+        # 复用进程级 keep-alive 连接池，省去每次对话重新 DNS/TCP/TLS 握手
+        resp = await get_http_client().post(
+            url,
+            json=payload,
+            headers=headers,
             timeout=float(model.timeout_seconds or 25),
-            trust_env=settings.HTTP_TRUST_ENV,
-        ) as client:
-            resp = await client.post(url, json=payload, headers=headers)
+        )
     except Exception as exc:  # noqa: BLE001 - 网络异常不能冒到分发链路
         return False, f"上游连接失败：{type(exc).__name__}", 0, 0
 
@@ -867,43 +920,43 @@ async def stream_complete(
     tokens_out = 0
 
     try:
-        async with httpx.AsyncClient(
+        async with get_http_client().stream(
+            "POST",
+            url,
+            json=payload,
+            headers=headers,
             timeout=float(model.timeout_seconds or 60),
-            trust_env=settings.HTTP_TRUST_ENV,
-        ) as client:
-            async with client.stream(
-                "POST", url, json=payload, headers=headers
-            ) as resp:
-                if resp.status_code >= 400:
-                    body = await resp.aread()
-                    snippet = body[:200].decode("utf-8", "replace")
-                    yield ("error", f"上游返回 {resp.status_code}：{snippet}")
-                    return
+        ) as resp:
+            if resp.status_code >= 400:
+                body = await resp.aread()
+                snippet = body[:200].decode("utf-8", "replace")
+                yield ("error", f"上游返回 {resp.status_code}：{snippet}")
+                return
 
-                async for raw in resp.aiter_lines():
-                    line = (raw or "").strip()
-                    if not line or line.startswith(":"):
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    chunk = line[5:].strip()
-                    if chunk == "[DONE]":
-                        break
-                    try:
-                        obj = json.loads(chunk)
-                    except ValueError:
-                        continue
+            async for raw in resp.aiter_lines():
+                line = (raw or "").strip()
+                if not line or line.startswith(":"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                chunk = line[5:].strip()
+                if chunk == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(chunk)
+                except ValueError:
+                    continue
 
-                    usage = obj.get("usage") or {}
-                    if usage:
-                        tokens_in = int(usage.get("prompt_tokens") or tokens_in)
-                        tokens_out = int(usage.get("completion_tokens") or tokens_out)
+                usage = obj.get("usage") or {}
+                if usage:
+                    tokens_in = int(usage.get("prompt_tokens") or tokens_in)
+                    tokens_out = int(usage.get("completion_tokens") or tokens_out)
 
-                    for choice in obj.get("choices") or []:
-                        piece = (choice.get("delta") or {}).get("content")
-                        if piece:
-                            collected.append(piece)
-                            yield ("delta", piece)
+                for choice in obj.get("choices") or []:
+                    piece = (choice.get("delta") or {}).get("content")
+                    if piece:
+                        collected.append(piece)
+                        yield ("delta", piece)
     except Exception as exc:  # noqa: BLE001 - 网络异常不能冒到调用方
         yield ("error", f"上游连接失败：{type(exc).__name__}")
         return
