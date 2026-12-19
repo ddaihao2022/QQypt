@@ -114,10 +114,12 @@ VALUES
 | 纯寒暄跳过检索 | 「你好/谢谢/哈哈/好的」等整句寒暄不调用查询向量化与精排、不注入知识上下文；带问题的句子（「你好，套餐多少钱」）不误伤 | `knowledge_rag.is_smalltalk` |
 | 查询向量 TTL/LRU 缓存 | 同模型同问题的向量在 10 分钟内复用（最多 512 条），第二次问答省一次 embedding 网络往返；不同问题/模型不会误用 | `knowledge_embedding.QUERY_CACHE_TTL=600`、`QUERY_CACHE_MAX=512` |
 | 上游 HTTP 长连接复用 | 对话（含流式）、查询向量化、rerank 共用一个 `httpx.AsyncClient`，复用 TLS 连接，不再每次请求重新握手；每次请求仍带各自模型超时 | `services/http_pool.py` |
+| 知识库首问答案缓存 | 相同机器人/模型/知识库状态下，完全相同的独立问题在 TTL 内直接复用上次成功答案（普通与流式共用），跳过上游模型：0 token、毫秒级返回；命中仍写调用明细。只缓存「无历史上下文 + 知识命中 + 无风险处理 + 扣费成功」的首问，带上下文的回答不写缓存，避免依赖前文的结果串到别的会话。配置、引用开关、文件内容/启停、向量索引或 FAQ 变化都会改变缓存键失效；命中时按当前过滤词重新扫描，失效则淘汰重算。模式开关为 `AI_ANSWER_CACHE_TTL_SECONDS=600`（0 关闭）、`AI_ANSWER_CACHE_MAX_ENTRIES=512`；进程内缓存，重启即清 | `ai_gateway._ANSWER_CACHE`、`clear_answer_cache()` |
 
 说明：实测延迟的绝大部分来自上游推理模型本身的排队与思考时间，输入/上下文越短通常首 token 越快；
 但单次延迟会随上游波动。优化目标看多日 p50/p95 与平均输入 token，而不是拿一次偶然快慢下结论。
 不建议通过把 `max_tokens` 压得很低来省 token（推理模型的思考也占输出预算，容易把正文挤空）。
+答案缓存只影响重复的独立问题（客服 FAQ 场景很常见）；它不替代模型质量，也不会缓存失败/被拦截的回答。
 
 ---
 
@@ -373,6 +375,7 @@ export PYTHONUTF8=1                 # Windows PowerShell: $env:PYTHONUTF8='1'
 python tests/ai_hybrid_rag_test.py  # 78 项：RRF/rerank/表格切块/引用/撤回/增量/阈值/报表端点
 python tests/ai_citation_toggle_test.py  # 38 项：输出参考资料开关（配置/非流式/流式/历史/日志）
 python tests/ai_perf_opt_test.py    # 37 项：精排取 3 条/历史预算/寒暄短路/查询缓存/HTTP 连接池
+python tests/ai_answer_cache_test.py  # 32 项：知识库首问答案缓存（0 token/失效/防上下文串答）
 python tests/ai_ingest_test.py      # 表格保留 + FAQ 自动生成/增量
 python tests/ai_quality_report_test.py
 python tests/ai_knowledge_test.py

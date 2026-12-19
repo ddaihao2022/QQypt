@@ -197,6 +197,12 @@ class Settings(BaseSettings):
     #: 完整问答对，长回答从尾部截断，既省 token 也降低长上下文带来的跑偏。
     AI_HISTORY_CHAR_BUDGET: int = 2000
     AI_HISTORY_MESSAGE_CHARS: int = 600
+    #: 知识库问答结果缓存：同一机器人/模型/知识库状态下，完全相同的独立问题
+    #: 在 TTL 内复用上一次成功答案，不再调用上游模型（零 token、毫秒级返回）。
+    #: 只缓存「无历史上下文」的首问答案，带上下文依赖的回答不会污染其他会话；
+    #: 机器人配置、文件启停/内容、索引、FAQ 变化会自动改变缓存键失效。
+    AI_ANSWER_CACHE_TTL_SECONDS: int = 600
+    AI_ANSWER_CACHE_MAX_ENTRIES: int = 512
 
     # ---- 知识库检索规模化阈值 ----
     # 现在向量存 JSON、检索时在进程内算余弦；几千个分块的耗时是毫秒级。

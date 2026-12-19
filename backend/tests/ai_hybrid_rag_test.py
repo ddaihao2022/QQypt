@@ -590,13 +590,13 @@ async def main() -> None:
                 str({k: s.get(k) for k in ("retrieval_attempts", "retrieval_hits", "hit_rate")}),
             )
             check(
-                "报表单次问答成本 = 折合 token / 成功数（576/3=192）",
+                "报表单次问答成本 = 折合 token / 成功数（含缓存命中 0 token：384/3=128）",
                 s["calls"] == 3
                 and s["successful_calls"] == 3
-                and s["tokens_in"] == 360
-                and s["tokens_out"] == 72
-                and s["cost_tokens"] == 576
-                and abs(s["avg_cost_per_success"] - 192.0) < 1e-9,
+                and s["tokens_in"] == 240
+                and s["tokens_out"] == 48
+                and s["cost_tokens"] == 384
+                and abs(s["avg_cost_per_success"] - 128.0) < 1e-9,
                 str({k: s.get(k) for k in ("calls", "tokens_in", "tokens_out", "cost_tokens", "avg_cost_per_success")}),
             )
             check(

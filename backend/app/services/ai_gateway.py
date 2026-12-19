@@ -18,10 +18,13 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -31,7 +34,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.crypto import decrypt_secret
 from app.core.events import is_replyable
-from app.models.ai_chat import AIModel, AIUsageLog, BotAIConfig
+from app.models.ai_chat import (
+    AIKnowledgeChunk,
+    AIKnowledgeFAQ,
+    AIKnowledgeFile,
+    AIModel,
+    AIUsageLog,
+    BotAIConfig,
+)
 from app.services import ai_credits
 from app.services.http_pool import get_http_client
 
@@ -41,6 +51,7 @@ __all__ = [
     "BLOCKED_FALLBACK",
     "answer",
     "build_system_prompt",
+    "clear_answer_cache",
     "load_config",
     "load_filters",
     "load_model",
@@ -61,6 +72,19 @@ BLOCKED_FALLBACK = (
 
 #: 命中替换类词时，跟在回复末尾的说明（让用户知道内容被处理过，不是模型抽风）
 WARN_TAIL = "\n\n（部分内容涉及敏感词，已按安全策略处理）"
+
+
+@dataclass
+class _CachedAnswer:
+    """一次成功知识库问答的可复用结果（进程内短期缓存，不落库）。"""
+
+    final_text: str
+    memory_text: str
+    citations: list[dict]
+    kb_mode: str
+    kb_hit: bool
+    kb_chunks: int
+
 
 # ---------------------------------------------------------------- 敏感话题
 
@@ -111,11 +135,16 @@ _HISTORY: "OrderedDict[str, tuple[float, list[dict]]]" = OrderedDict()
 _HISTORY_TTL = 30 * 60
 _HISTORY_MAX_KEYS = 5000
 
+#: 知识库首问答案缓存：key(哈希) → (过期 monotonic 时间, 结果)。只在进程内，重启即清；
+#: 保护隐私不跨机器人（key 含 bot_id），配置/文件/索引变化会改变 key 自动失效。
+_ANSWER_CACHE: "OrderedDict[str, tuple[float, _CachedAnswer]]" = OrderedDict()
+
 
 def reset_runtime_state() -> None:
     """清空进程内的频控与上下文（测试用）。"""
     _RATE.clear()
     _HISTORY.clear()
+    clear_answer_cache()
     # 查询向量缓存与频控/上下文一样是进程内状态，重置运行时一并清掉
     try:
         from app.services import knowledge_embedding
@@ -123,6 +152,11 @@ def reset_runtime_state() -> None:
         knowledge_embedding.clear_query_cache()
     except Exception:  # noqa: BLE001 - 清理缓存失败不影响主流程
         pass
+
+
+def clear_answer_cache() -> None:
+    """只清知识库问答缓存，保留对话上下文（测试/运维手动失效用）。"""
+    _ANSWER_CACHE.clear()
 
 
 def _too_fast(bot_id: int, limit_per_minute: int) -> bool:
@@ -179,6 +213,143 @@ def _fit_history_budget(
     while history and history[0].get("role") != "user":
         history.pop(0)
     return history
+
+
+_CACHE_QUERY_TRIM = " \t\r\n\u3000，。！？!?、,.~～…"
+
+
+def _normalize_cache_query(query: str) -> str:
+    """缓存键用的轻量归一化：去首尾标点/压缩空白/英文小写，不改句内词序。"""
+    normalized = re.sub(r"[\s\u3000]+", " ", (query or "").strip().lower())
+    return normalized.strip(_CACHE_QUERY_TRIM)
+
+
+def _answer_cache_ttl_seconds() -> float:
+    try:
+        return max(0.0, float(settings.AI_ANSWER_CACHE_TTL_SECONDS or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _answer_cache_get(key: str) -> _CachedAnswer | None:
+    item = _ANSWER_CACHE.get(key)
+    if item is None:
+        return None
+    expires_at, entry = item
+    if time.monotonic() >= expires_at:
+        _ANSWER_CACHE.pop(key, None)
+        return None
+    _ANSWER_CACHE.move_to_end(key)
+    return entry
+
+
+def _answer_cache_put(key: str, entry: _CachedAnswer) -> None:
+    if _answer_cache_ttl_seconds() <= 0:
+        return
+    try:
+        max_entries = max(1, int(settings.AI_ANSWER_CACHE_MAX_ENTRIES or 512))
+    except (TypeError, ValueError):
+        max_entries = 512
+    _ANSWER_CACHE[key] = (time.monotonic() + _answer_cache_ttl_seconds(), entry)
+    _ANSWER_CACHE.move_to_end(key)
+    while len(_ANSWER_CACHE) > max_entries:
+        _ANSWER_CACHE.popitem(last=False)
+
+
+def _answer_cache_drop(key: str) -> None:
+    _ANSWER_CACHE.pop(key, None)
+
+
+async def _answer_cache_key(
+    session: AsyncSession,
+    cfg: BotAIConfig,
+    model: AIModel,
+    query: str,
+    bot_id: int,
+) -> str | None:
+    """生成知识库问答缓存键；不满足缓存条件返回 None（不查后续表）。
+
+    只有启用知识库、有启用文件、问题非空且 TTL>0 才进入缓存逻辑。
+    key 覆盖所有会改变答案的可见状态：机器人配置、模型、启用文件（内容指纹/字数/
+    更新时间）、分块向量索引规模、FAQ 规模。上传/更新/启停/重建索引/生成 FAQ/
+    改提示词或引用开关后 key 自动不同，旧缓存自然失效，不需要手工清。
+    """
+    if _answer_cache_ttl_seconds() <= 0:
+        return None
+    if not getattr(cfg, "knowledge_enabled", False):
+        return None
+    normalized = _normalize_cache_query(query)
+    if not normalized:
+        return None
+
+    files = (
+        await session.execute(
+            select(
+                AIKnowledgeFile.id,
+                AIKnowledgeFile.enabled,
+                AIKnowledgeFile.chars,
+                AIKnowledgeFile.content_hash,
+                AIKnowledgeFile.updated_at,
+            )
+            .where(AIKnowledgeFile.bot_id == bot_id)
+            .order_by(AIKnowledgeFile.id.asc())
+        )
+    ).all()
+    if not any(bool(row[1]) for row in files):
+        return None
+    file_sig = tuple(
+        (
+            int(row[0]),
+            bool(row[1]),
+            int(row[2] or 0),
+            row[3] or "",
+            row[4].isoformat() if row[4] is not None else "",
+        )
+        for row in files
+    )
+    chunk_row = (
+        await session.execute(
+            select(
+                func.count(AIKnowledgeChunk.id),
+                func.count(AIKnowledgeChunk.embedding),
+                func.coalesce(func.max(AIKnowledgeChunk.id), 0),
+            ).where(AIKnowledgeChunk.bot_id == bot_id)
+        )
+    ).one()
+    faq_row = (
+        await session.execute(
+            select(
+                func.count(AIKnowledgeFAQ.id),
+                func.coalesce(func.max(AIKnowledgeFAQ.id), 0),
+            ).where(AIKnowledgeFAQ.bot_id == bot_id)
+        )
+    ).one()
+    state = (
+        int(bot_id),
+        normalized,
+        (
+            cfg.system_prompt or "",
+            cfg.knowledge or "",
+            bool(cfg.knowledge_enabled),
+            _citation_output_enabled(cfg),
+            int(cfg.max_tokens or 0),
+            float(cfg.temperature if cfg.temperature is not None else 0.0),
+            int(cfg.max_input_chars or 0),
+            cfg.model_code or "",
+            repr(cfg.updated_at),
+        ),
+        (
+            getattr(model, "id", None),
+            model.code,
+            model.upstream_model or "",
+            model.base_url or "",
+            int(model.max_tokens or 0),
+        ),
+        file_sig,
+        tuple(int(value or 0) for value in chunk_row),
+        tuple(int(value or 0) for value in faq_row),
+    )
+    return hashlib.sha256(repr(state).encode("utf-8")).hexdigest()
 
 
 def _history_of(key: str, turns: int) -> list[dict]:
@@ -708,6 +879,57 @@ async def answer(
     turns = int(cfg.context_turns or 0)
     history = _history_of(key, turns)
 
+    # 知识库首问缓存：相同问题 + 相同配置/资料状态在 TTL 内直接复用上次成功答案，
+    # 不再调用上游模型、不扣 token（命中与普通回答一样写调用明细，便于审计/统计）。
+    cache_started = time.perf_counter()
+    cache_key = await _answer_cache_key(session, cfg, model, content, bot.id)
+    if cache_key:
+        cached = _answer_cache_get(cache_key)
+        if cached is not None:
+            cache_filters = await load_filters(session, bot.id)
+            _scanned, cache_risk, _reason = scan(cached.final_text, cache_filters)
+            if cache_risk == "none":
+                cache_latency = int((time.perf_counter() - cache_started) * 1000)
+                ai_credits.log_usage(
+                    session,
+                    user_id=bot.user_id,
+                    bot_id=bot.id,
+                    event_id=msg.event_id,
+                    scene=msg.scene,
+                    model_code=model.code,
+                    tokens_in=0,
+                    tokens_out=0,
+                    cost_tokens=0,
+                    latency_ms=cache_latency,
+                    ok=True,
+                    error=None,
+                    asker=msg.user_openid,
+                    question=content,
+                    answer=cached.final_text,
+                    risk_level="none",
+                    risk_reason=None,
+                    streamed=False,
+                    kb_mode=cached.kb_mode,
+                    kb_hit=cached.kb_hit,
+                    kb_chunks=cached.kb_chunks,
+                    kb_citations=[dict(c) for c in cached.citations],
+                    rerank_used=False,
+                    retrieval_ms=0,
+                )
+                _remember(key, content, cached.memory_text, turns)
+                final_cached = cached.final_text
+                greeting = (cfg.greeting or "").strip()
+                if greeting and not history:
+                    final_cached = f"{greeting}\n{final_cached}"
+                logger.info(
+                    "机器人 %s AI 回复命中知识库问答缓存（0 token，%sms）",
+                    bot.id,
+                    cache_latency,
+                )
+                return ("text", final_cached)
+            # 缓存文本碰到新增过滤词：淘汰旧项，重新生成一遍过最新过滤规则
+            _answer_cache_drop(cache_key)
+
     system_prompt, knowledge = await build_system_prompt(session, cfg, content)
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
@@ -802,6 +1024,21 @@ async def answer(
 
     # 上下文记清理后的正文：提示尾巴和替换标记别喂回模型
     _remember(key, content, remember_text, turns)
+
+    # 只缓存「无历史上下文 + 知识命中 + 未触发风险处理 + 已扣费成功」的独立问答，
+    # 带上下文的回答不写缓存，避免把依赖前文的结果泄漏给其它会话。
+    if cache_key and not history and risk_level == "none" and knowledge.hit:
+        _answer_cache_put(
+            cache_key,
+            _CachedAnswer(
+                final_text=final_text,
+                memory_text=remember_text,
+                citations=[dict(c) for c in citations],
+                kb_mode=knowledge.mode,
+                kb_hit=True,
+                kb_chunks=knowledge.chunks,
+            ),
+        )
 
     # 群里第一次说话时带一句招呼，后面的连续对话不再重复
     greeting = (cfg.greeting or "").strip()
@@ -1032,10 +1269,57 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
 
     key = _hkey(bot.id, msg.scene, msg.user_openid or msg.group_openid)
     turns = int(cfg.context_turns or 0)
+    prior_history = _history_of(key, turns)
+    cache_started = time.perf_counter()
+    cache_key = await _answer_cache_key(session, cfg, model, content, bot.id)
+    if cache_key:
+        cached = _answer_cache_get(cache_key)
+        if cached is not None:
+            cache_filters = await load_filters(session, bot.id)
+            _scanned, cache_risk, _reason = scan(cached.final_text, cache_filters)
+            if cache_risk == "none":
+                cache_latency = int((time.perf_counter() - cache_started) * 1000)
+                ai_credits.log_usage(
+                    session,
+                    user_id=bot.user_id,
+                    bot_id=bot.id,
+                    event_id=msg.event_id,
+                    scene=msg.scene,
+                    model_code=model.code,
+                    tokens_in=0,
+                    tokens_out=0,
+                    cost_tokens=0,
+                    latency_ms=cache_latency,
+                    ok=True,
+                    error=None,
+                    asker=msg.user_openid,
+                    question=content,
+                    answer=cached.final_text,
+                    risk_level="none",
+                    risk_reason=None,
+                    streamed=True,
+                    kb_mode=cached.kb_mode,
+                    kb_hit=cached.kb_hit,
+                    kb_chunks=cached.kb_chunks,
+                    kb_citations=[dict(c) for c in cached.citations],
+                    rerank_used=False,
+                    retrieval_ms=0,
+                )
+                _remember(key, content, cached.memory_text, turns)
+                logger.info(
+                    "机器人 %s 流式 AI 回复命中知识库问答缓存（0 token，%sms）",
+                    bot.id,
+                    cache_latency,
+                )
+                # 复用正常的 delta/done 协议：上游流式消费者无需感知缓存
+                yield ("delta", cached.final_text)
+                yield ("done", (0, 0, cached.final_text))
+                return
+            _answer_cache_drop(cache_key)
     system_prompt, knowledge = await build_system_prompt(session, cfg, content)
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
-        *_history_of(key, turns),
+        *prior_history,
         {"role": "user", "content": content},
     ]
 
@@ -1186,6 +1470,18 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
         yield ("fallback", "AI 助手的额度刚刚用完，需要机主充值后才能继续使用。")
         return
 
+    if cache_key and not prior_history and risk_level == "none" and knowledge.hit:
+        _answer_cache_put(
+            cache_key,
+            _CachedAnswer(
+                final_text=final_text,
+                memory_text=remember_text,
+                citations=[dict(c) for c in citations],
+                kb_mode=knowledge.mode,
+                kb_hit=True,
+                kb_chunks=knowledge.chunks,
+            ),
+        )
     _remember(key, content, remember_text, turns)
     yield ("done", (tokens_in, tokens_out, final_text))
 

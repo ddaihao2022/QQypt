@@ -280,6 +280,8 @@ async def main() -> None:
             check("关闭时流式日志 answer 干净", first_stream_log.answer == "下单后 7 天内可无理由退款。", repr(first_stream_log.answer))
 
             # 第二轮同一会话：stream_captured[-1] 应包含上一轮历史
+            # 清掉问答缓存但保留历史，确保第二轮真的走上游（否则相同问题会直接命中缓存）
+            ai_gateway.clear_answer_cache()
             async for _kind, _data in ai_gateway.stream_answer(db, bot, msg(bot.id)):
                 pass
             await db.flush()
