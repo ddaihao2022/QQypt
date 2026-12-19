@@ -1,0 +1,19 @@
+PASS ai_tokendance_topup_test.py 通过 24 项，失败 0 项
+PASS ai_knowledge_gaps_test.py 通过 24 项，失败 0 项
+PASS ai_handoff_test.py 通过 47 项，失败 0 项
+PASS tokendance_integration_test.py 通过 65 项，失败 0 项
+PASS ai_overview_test.py 通过 12 项，失败 0 项
+PASS ai_answer_cache_test.py 通过 32 项，失败 0 项
+PASS ai_perf_opt_test.py 通过 37 项，失败 0 项
+PASS ai_citation_toggle_test.py 通过 38 项，失败 0 项
+PASS ai_hybrid_rag_test.py 通过 78 项，失败 0 项
+PASS ai_ingest_test.py 通过 69 项，失败 0 项
+PASS ai_quality_report_test.py 通过 299 项，失败 0 项
+PASS ai_knowledge_test.py 通过 25 项，失败 0 项
+PASS ai_rag_test.py 通过 18 项，失败 0 项
+PASS ai_embedding_test.py 通过 14 项，失败 0 项
+PASS ai_chat_test.py 通过 44 项，失败 0 项
+PASS ai_chat_mock_test.py 通过 30 项，失败 0 项
+PASS ai_audit_risk_test.py 通过 24 项，失败 0 项
+PASS ai_stream_test.py 通过 7 项，失败 0 项
+TOTAL_PASSED=887

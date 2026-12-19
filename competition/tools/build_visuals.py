@@ -495,7 +495,7 @@ def make_architecture() -> Image.Image:
         "FastAPI + SQLAlchemy 异步",
         "PostgreSQL · 多租户",
         "AES-GCM · 风控",
-        "863 项测试 · 53 页检查",
+        "887 项测试 · 53 页检查",
     ]
     x = 232
     for text in chips:
@@ -630,7 +630,7 @@ def make_case_card() -> Image.Image:
         ("混合检索 RAG", "向量语义 + 中文关键词 + 自动 FAQ 三路召回；RRF 融合后用 BGE 重排，只把最相关的 3 条高置信证据交给模型。", "#146BFF", "RAG"),
         ("有据可查", "回答保留 [S1] 来源标记，服务端生成真实文件、段落与摘录脚注；引用输出可按机器人开关，未采用的来源不会乱标。", "#2C63E8", "引用"),
         ("知识可治理", "支持 PDF / DOCX / XLSX / CSV 等摄取并保留表格结构；文件级启停、自动 FAQ、索引可视；知识盲区雷达记录未命中与转人工问题。", "#0D8BB3", "知识"),
-        ("TokenDance 统一接入", "OAuth + PKCE 每用户授权，Key 加密保存；实时 79 个模型，按自己的 TokenDance 账户计费；应用归因、会话粘滞与恢复动作齐全。", "#6A55D9", "模型"),
+        ("TokenDance 统一接入", "OAuth + PKCE 每用户授权，Key 加密保存；实时 79 个模型，按自己的 TokenDance 账户计费；应用归因、会话粘滞、余额不足充值并重试。", "#6A55D9", "模型"),
         ("人工无缝接管", "用户要求人工直接跳过模型；AI 判断需人工时拦截草稿，飞书机器人/邮件通知原问题、AI 草稿与会话直达链接，5 分钟冷却。", "#2A9D6F", "人机"),
         ("质量与成本可度量", "试跑可看系统提示词、证据与耗时；质量报表人工标注准确率；上下文 -40.8%、输入 Token -27%、重复 FAQ 缓存 0 Token。", "#B47A16", "运营"),
     ]
@@ -694,7 +694,7 @@ def make_case_card() -> Image.Image:
     d.text((rx, foot_y + 80), "https://qqbot.sparkmaker.online/", font=font("medium", 29), fill=rgb(WHITE))
     d.text((rx, foot_y + 126), "代码仓库  github.com/ddaihao2022/qqypt", font=font("regular", 23), fill=rgb("#C5D8F4"))
     d.text((1740, foot_y + 44), "验证与状态", font=font("medium", 23), fill=rgb("#8FEAFF"))
-    d.text((1740, foot_y + 80), "863 项后端测试通过（含真实流式 7 项）", font=font("medium", 23), fill=rgb(WHITE))
+    d.text((1740, foot_y + 80), "887 项后端测试通过（含真实流式 7 项）", font=font("medium", 23), fill=rgb(WHITE))
     d.text((1740, foot_y + 116), "53 个前端页面渲染检查通过 · 生产已上线", font=font("regular", 22), fill=rgb("#C5D8F4"))
     d.text((1740, foot_y + 154), "Vue 3 · FastAPI · PostgreSQL · TokenDance · 飞书/邮件", font=font("regular", 20), fill=rgb("#9DB6D9"))
     d.line((146, H - 34, W - 146, H - 34), fill=(130, 190, 255, 40), width=1)
@@ -757,7 +757,7 @@ def make_product_page() -> Image.Image:
         ("混合检索 RAG", "向量 + 中文关键词 + 自动 FAQ 三路召回；RRF 融合后 BGE 精排，只留 3 条高置信证据；精排失败自动降级不中断。", "#146BFF", "RAG"),
         ("有据可查", "回答带 [S1] 来源标记，服务端生成真实文件、段落与摘录脚注；引用输出可开关；质量报表支持人工标注与来源核对。", "#3159D6", "可信"),
         ("知识可治理", "多格式摄取并保留表格结构；文件级启停/软撤回；自动 FAQ 与索引状态；知识盲区雷达聚合未命中/转人工问题，支持标记补齐/忽略。", "#0C8FB5", "知识"),
-        ("TokenDance 统一接入", "OAuth + PKCE 每用户授权自己的 TokenDance 账号，Key AES-GCM 加密保存；79 个实时模型；应用归因与会话粘滞。", "#6751CF", "模型"),
+        ("TokenDance 统一接入", "OAuth + PKCE 每用户授权自己的 TokenDance 账号，Key AES-GCM 加密保存；79 个实时模型；应用归因、余额不足唤起充值并自动重试。", "#6751CF", "模型"),
         ("人工无缝接管", "关键词直转人工；AI 判断需人工时拦截草稿；飞书机器人/邮件通知原问题、AI 草稿与会话深链；人工在会话页回复。", "#239568", "人工"),
         ("多租户运营底座", "QQ 群聊/私聊/频道、WebSocket/Webhook 双通道；会话实时查看、发送日志、敏感词风控、额度与加密凭据。", "#A36C10", "底座"),
     ]
@@ -794,7 +794,7 @@ def make_trust_page() -> Image.Image:
         ("01", "官方 OAuth + PKCE", "用户确认授权，一次性 state 10 分钟有效"),
         ("02", "Key 服务端加密保存", "AES-GCM；前端只显示脱敏 hint；回调不泄露 Key"),
         ("03", "统一网关调用", "实时 79 个对话模型；请求带 X-App-URL 归因与会话标识"),
-        ("04", "恢复动作闭环", "余额不足→充值引导；失效→重新授权；周期额度→等待/重授"),
+        ("04", "恢复动作闭环", "余额不足→创建充值订单、到账自动重试；失效→重新授权；周期额度→等待/重授"),
     ]
     y = 404
     for num, title, desc in steps1:
@@ -828,7 +828,7 @@ def make_trust_page() -> Image.Image:
     # bottom security strip
     shadow_card(img, (96, 946, W - 96, 1034), 24, fill="#EAF2FF", outline="#CFDDF3", width=2, shadow_alpha=0, blur=1, offset=(0, 0))
     d = ImageDraw.Draw(img)
-    labels = ["多租户隔离", "AES-GCM 凭据加密", "Ed25519 验签 / OAuth PKCE", "敏感词与输出风控", "后台异步通知", "863 项后端测试通过"]
+    labels = ["多租户隔离", "AES-GCM 凭据加密", "Ed25519 验签 / OAuth PKCE", "敏感词与输出风控", "后台异步通知", "887 项后端测试通过"]
     x = 128
     for te in labels:
         d.ellipse((x, 984, x + 12, 996), fill=rgb(BLUE))
@@ -875,8 +875,8 @@ def make_results_page() -> Image.Image:
     d = ImageDraw.Draw(img)
     d.text((132, 642), "工程验证", font=font("bold", 32), fill=rgb(LIME))
     checks = [
-        "863 项后端测试通过（含真实流式 7 项）",
-        "24 项知识盲区 + 47 项人工接管专项验证",
+        "887 项后端测试通过（含真实流式 7 项）",
+        "24 项盲区 + 47 项接管 + 24 项充值专项验证",
         "前端构建通过，53 个页面渲染冒烟全部通过",
         "生产健康运行；TokenDance / 人工接管 / 知识盲区已上线",
     ]
