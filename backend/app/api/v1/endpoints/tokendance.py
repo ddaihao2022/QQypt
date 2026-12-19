@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Response, status
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -16,6 +18,11 @@ from app.services import tokendance
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+class TokenDanceTopUpIn(BaseModel):
+    #: 充值金额（元），TokenDance 要求整数 1–100000
+    amount: int = Field(..., ge=1, le=100000)
 
 
 @router.get("/ai/tokendance/status", summary="当前用户的 TokenDance 连接状态")
@@ -145,3 +152,87 @@ async def tokendance_pricing(
         "app_url": settings.TOKENDANCE_APP_URL,
         "source": source,
     }
+
+
+async def _topup_key_and_auth(db: AsyncSession, user_id: int):
+    auth = await tokendance.get_authorization(db, user_id)
+    if auth is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请先连接 TokenDance 账号，再发起充值。",
+        )
+    if (auth.recovery_action or "").strip().lower() == "reauthorize_api_key":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="TokenDance 授权已失效，请先重新连接 TokenDance 账号。",
+        )
+    try:
+        key = decrypt_secret(auth.api_key_encrypted)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="TokenDance 授权数据不可用，请重新连接。",
+        ) from exc
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="TokenDance 授权数据不可用，请重新连接。",
+        )
+    return key, auth
+
+
+async def _mark_topup_reauth(db: AsyncSession, auth) -> None:
+    """TokenDance 充值接口返回 401/403：标记需要重新授权并提交。"""
+    auth.recovery_action = "reauthorize_api_key"
+    auth.status = "authorization_lost"
+    auth.recovery_detail = "TokenDance 充值接口返回授权失效"
+    auth.updated_at = datetime.utcnow()
+    await db.commit()
+
+
+@router.post("/ai/tokendance/topup/sessions", summary="创建 TokenDance 充值会话（余额不足时唤起充值）")
+async def tokendance_topup_create(
+    payload: TokenDanceTopUpIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """按用户当前 TokenDance Key 在其账户下创建充值订单。
+
+    返回 PC 聚合码内容 payment_url、可选支付宝深链 alipay_url、订单 id/status/expired_at。
+    前端 PC 将 payment_url 渲染为二维码；移动端只展示支付宝按钮，不把 payment_url 当地址打开。
+    """
+    key, auth = await _topup_key_and_auth(db, user.id)
+    try:
+        return await tokendance.create_topup_session(key, payload.amount)
+    except tokendance.TokenDanceError as exc:
+        if exc.code == "reauthorize_required":
+            await _mark_topup_reauth(db, auth)
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if exc.code == "invalid_amount":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.get("/ai/tokendance/topup/sessions/{session_id}", summary="查询 TokenDance 充值会话状态")
+async def tokendance_topup_status(
+    session_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """查询充值结果；只有 status=paid 才视为到账并清除 top_up_balance 恢复状态。"""
+    key, auth = await _topup_key_and_auth(db, user.id)
+    try:
+        data = await tokendance.get_topup_session(key, session_id)
+    except tokendance.TokenDanceError as exc:
+        if exc.code == "reauthorize_required":
+            await _mark_topup_reauth(db, auth)
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if exc.code == "invalid_session":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    cleared = False
+    if data.get("status") == "paid":
+        cleared = await tokendance.clear_topup_recovery(db, user.id)
+        if cleared:
+            await db.commit()
+    return {**data, "recovery_cleared": cleared}

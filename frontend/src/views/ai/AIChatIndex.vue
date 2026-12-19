@@ -58,11 +58,9 @@
                 v-if="td.recovery_action === 'top_up_balance'"
                 size="small"
                 type="primary"
-                href="https://tokendance.space/"
-                target="_blank"
-                rel="noopener"
+                @click="topupOpen = true"
               >
-                去 TokenDance 充值
+                去充值并恢复
               </a-button>
               <a-button
                 v-if="td.recovery_action !== 'top_up_balance'"
@@ -89,6 +87,7 @@
           </a-button>
           <template v-else>
             <a-button type="primary" :loading="connecting" @click="connect">重新授权</a-button>
+            <a-button @click="topupOpen = true">充值余额</a-button>
             <a-button :disabled="td.needs_reauth" @click="loadPricing">查看分润价目</a-button>
             <a-popconfirm
               title="断开后会删除 QBot 本地保存的 TokenDance Key，机器人 AI 将暂停，确定断开？"
@@ -188,6 +187,7 @@
         </div>
       </a-spin>
     </a-modal>
+    <TokenDanceTopUp v-model:open="topupOpen" @paid="onTopupPaid" />
   </div>
 </template>
 
@@ -196,6 +196,7 @@ import { reactive, ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import TokenDanceTopUp from '@/components/TokenDanceTopUp.vue'
 import { detailText } from '@/api'
 import { aiChatApi } from '@/api/aiChat'
 import { formatDateTime } from '@/utils/time'
@@ -212,6 +213,7 @@ const pricingOpen = ref(false)
 const pricingLoading = ref(false)
 const pricingText = ref('')
 const pricingError = ref('')
+const topupOpen = ref(false)
 
 const td = reactive({
   connected: false,
@@ -370,6 +372,12 @@ async function loadPricing() {
   } finally {
     pricingLoading.value = false
   }
+}
+
+async function onTopupPaid() {
+  topupOpen.value = false
+  message.success('充值已到账，TokenDance 余额已更新，可以继续使用 AI 客服了')
+  await loadStatus()
 }
 
 const goConfig = (record) => router.push(`/bots/${record.bot_id}/ai`)

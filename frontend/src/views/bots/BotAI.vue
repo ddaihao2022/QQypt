@@ -26,7 +26,13 @@
         :message="tdStatus.recovery_message || 'TokenDance 授权需要处理'"
       >
         <template #action>
-          <a-button size="small" type="primary" @click="goTokenDance">去处理</a-button>
+          <a-button
+            size="small"
+            type="primary"
+            @click="tdStatus.recovery_action === 'top_up_balance' ? openTopupFromStatus() : goTokenDance()"
+          >
+            {{ tdStatus.recovery_action === 'top_up_balance' ? '去充值' : '去处理' }}
+          </a-button>
         </template>
       </a-alert>
 
@@ -501,7 +507,11 @@
             type="error"
             show-icon
             :message="testResult.error"
-          />
+          >
+            <template v-if="testResult.recovery_action === 'top_up_balance'" #action>
+              <a-button size="small" type="primary" @click="openTopupForRetry">充值并重试</a-button>
+            </template>
+          </a-alert>
 
           <div v-if="testResult && testResult.ok && !streamText" class="answer-box">
             {{ testResult.answer }}
@@ -558,6 +568,7 @@
           </a-collapse>
         </a-space>
       </a-card>
+      <TokenDanceTopUp v-model:open="topupOpen" @paid="onTopupPaid" />
     </a-spin>
   </div>
 </template>
@@ -574,6 +585,7 @@ import {
   WarningOutlined,
 } from '@ant-design/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import TokenDanceTopUp from '@/components/TokenDanceTopUp.vue'
 import { detailText } from '@/api'
 import { useAuthStore } from '@/stores/auth'
 import { aiChatApi } from '@/api/aiChat'
@@ -625,6 +637,8 @@ const handoffForm = reactive({
 })
 const handoffSaving = ref(false)
 const handoffTesting = ref(false)
+const topupOpen = ref(false)
+const topupRetryMode = ref('test')
 const testInput = ref('')
 const testResult = ref(null)
 const testCard = ref(null)
@@ -1038,6 +1052,7 @@ async function runTest() {
     return
   }
   testing.value = true
+  topupRetryMode.value = 'test'
   testResult.value = null
   streamMeta.value = null
   try {
@@ -1065,6 +1080,7 @@ async function runStreamTest() {
   }
   const auth = useAuthStore()
   streaming.value = true
+  topupRetryMode.value = 'stream'
   streamText.value = ''
   testResult.value = null
   streamMeta.value = null
@@ -1152,7 +1168,23 @@ async function runStreamTest() {
           }
           streamText.value = ''
         } else if (evt.type === 'error') {
-          message.error(evt.message || '生成失败')
+          const errText = evt.message || '生成失败'
+          if (errText.includes('余额不足')) {
+            testResult.value = {
+              ok: false,
+              error: errText,
+              recovery_action: 'top_up_balance',
+              provider: 'tokendance',
+              tokens_in: 0,
+              tokens_out: 0,
+              cost_tokens: 0,
+              citations: [],
+              kb_mode: '',
+            }
+            topupRetryMode.value = 'stream'
+          } else {
+            message.error(errText)
+          }
         }
       }
     }
@@ -1164,6 +1196,28 @@ async function runStreamTest() {
 }
 
 const goTokenDance = () => router?.push('/ai')
+
+function openTopupForRetry() {
+  topupOpen.value = true
+}
+
+function openTopupFromStatus() {
+  topupRetryMode.value = ''
+  topupOpen.value = true
+}
+
+async function onTopupPaid() {
+  topupOpen.value = false
+  const mode = topupRetryMode.value
+  if (!mode) {
+    message.success('充值已到账，TokenDance 余额已更新')
+    return
+  }
+  message.success('充值已到账，正在自动重试刚才的试跑…')
+  await nextTick()
+  if (mode === 'stream') await runStreamTest()
+  else await runTest()
+}
 
 onMounted(load)
 </script>

@@ -44,6 +44,13 @@ export const aiChatApi = {
   tokendancePricing() {
     return api.get('/v1/ai/tokendance/pricing')
   },
+  // ===== TokenPay：余额不足时创建充值会话，每 3 秒轮询到账后重试原请求 =====
+  tokendanceCreateTopup(amount) {
+    return api.post('/v1/ai/tokendance/topup/sessions', { amount })
+  },
+  tokendanceTopupStatus(sessionId) {
+    return api.get(`/v1/ai/tokendance/topup/sessions/${encodeURIComponent(sessionId)}`)
+  },
   listKnowledge(botId) {
     return api.get(`/v1/bots/${botId}/ai/knowledge`)
   },

@@ -21,7 +21,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -398,6 +398,18 @@ async def mark_success(session: AsyncSession, user_id: int) -> None:
         auth.updated_at = now
 
 
+async def clear_topup_recovery(session: AsyncSession, user_id: int) -> bool:
+    """充值订单确认 paid 后清除 top_up_balance 恢复动作（不主动 commit）。"""
+    auth = await get_authorization(session, user_id)
+    if auth is None or (auth.recovery_action or "").strip().lower() != "top_up_balance":
+        return False
+    auth.recovery_action = ""
+    auth.recovery_detail = ""
+    auth.status = "connected"
+    auth.updated_at = datetime.utcnow()
+    return True
+
+
 # ---------------------------------------------------------------- 模型调用解析
 
 
@@ -555,3 +567,111 @@ async def fetch_profit_share_pricing(api_key: str) -> str:
             code="pricing_failed",
         )
     return resp.text
+
+
+# ---------------------------------------------------------------- 余额不足：充值会话
+
+
+def _sanitize_payment_session(raw) -> dict:
+    """只返回前端充值需要的白名单字段；不返回 Key / 原始响应其他内容。"""
+    if not isinstance(raw, dict):
+        raise TokenDanceError("TokenDance 充值接口返回格式异常，请稍后重试。", code="topup_failed")
+    session_id = str(raw.get("id") or "").strip()
+    status = str(raw.get("status") or "").strip().lower()
+    if not session_id or not status:
+        raise TokenDanceError("TokenDance 充值接口未返回有效订单，请稍后重试。", code="topup_failed")
+
+    def _int_or_none(value):
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "id": session_id,
+        "amount": _int_or_none(raw.get("amount")),
+        "status": status,
+        "payment_url": str(raw.get("payment_url") or ""),
+        "alipay_url": str(raw.get("alipay_url") or ""),
+        "expired_at": _int_or_none(raw.get("expired_at")),
+        "created_at": _int_or_none(raw.get("created_at")),
+        "paid_at": _int_or_none(raw.get("paid_at")),
+    }
+
+
+def _parse_payment_body(body):
+    if isinstance(body, dict) and isinstance(body.get("session"), dict):
+        return body["session"]
+    return body
+
+
+def _payment_headers(api_key: str) -> dict:
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+async def create_topup_session(api_key: str, amount: int) -> dict:
+    """余额不足时用当前用户的 TokenDance Key 创建充值会话。
+
+    金额单位为元，只接受整数 1–100000（与 TokenDance 充值接口契约一致）。
+    返回白名单字段：会话 id、金额、状态、PC 聚合码内容 payment_url、可选支付宝深链等。
+    """
+    key = (api_key or "").strip()
+    if not key:
+        raise TokenDanceError("尚未连接 TokenDance 账号，无法发起充值。", code="not_connected")
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount < 1 or amount > 100000:
+        raise TokenDanceError("充值金额必须为 1–100000 元的整数。", code="invalid_amount")
+    base = settings.TOKENDANCE_PAYMENT_BASE_URL.rstrip("/")
+    try:
+        resp = await get_http_client().post(
+            f"{base}/payment/sessions",
+            json={"amount": amount},
+            headers=_payment_headers(key),
+            timeout=20.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("TokenDance 创建充值会话网络失败：%s", type(exc).__name__)
+        raise TokenDanceError("创建 TokenDance 充值订单网络失败，请稍后重试。", code="topup_failed") from exc
+    if resp.status_code >= 400:
+        if resp.status_code in (401, 403):
+            raise TokenDanceError("TokenDance 授权已失效，请重新连接 TokenDance 后再充值。", code="reauthorize_required", action="reauthorize_api_key")
+        logger.warning("TokenDance 创建充值会话失败 HTTP %s", resp.status_code)
+        raise TokenDanceError(f"创建 TokenDance 充值订单失败（HTTP {resp.status_code}），请稍后重试。", code="topup_failed")
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise TokenDanceError("TokenDance 充值接口返回异常，请稍后重试。", code="topup_failed") from exc
+    return _sanitize_payment_session(_parse_payment_body(body))
+
+
+async def get_topup_session(api_key: str, session_id: str) -> dict:
+    """查询充值会话状态。调用方按文档建议约每 3 秒轮询，到账状态以 ``paid`` 为准。"""
+    key = (api_key or "").strip()
+    if not key:
+        raise TokenDanceError("尚未连接 TokenDance 账号，无法查询充值订单。", code="not_connected")
+    sid = str(session_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", sid):
+        raise TokenDanceError("充值订单号格式不正确。", code="invalid_session")
+    base = settings.TOKENDANCE_PAYMENT_BASE_URL.rstrip("/")
+    try:
+        resp = await get_http_client().get(
+            f"{base}/payment/sessions/{quote(sid, safe='')}",
+            headers=_payment_headers(key),
+            timeout=15.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("TokenDance 查询充值会话网络失败：%s", type(exc).__name__)
+        raise TokenDanceError("查询 TokenDance 充值结果网络失败，请稍后重试。", code="topup_status_failed") from exc
+    if resp.status_code >= 400:
+        if resp.status_code in (401, 403):
+            raise TokenDanceError("TokenDance 授权已失效，请重新连接 TokenDance 后再查询充值。", code="reauthorize_required", action="reauthorize_api_key")
+        logger.warning("TokenDance 查询充值会话失败 HTTP %s", resp.status_code)
+        raise TokenDanceError(f"查询 TokenDance 充值订单失败（HTTP {resp.status_code}），请稍后重试。", code="topup_status_failed")
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise TokenDanceError("TokenDance 充值状态接口返回异常，请稍后重试。", code="topup_status_failed") from exc
+    return _sanitize_payment_session(_parse_payment_body(body))

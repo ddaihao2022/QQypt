@@ -208,6 +208,8 @@ class Settings(BaseSettings):
     TOKENDANCE_GATEWAY_BASE_URL: str = "https://tokendance.space/gateway/v1"
     TOKENDANCE_AUTH_URL: str = "https://tokendance.space/auth"
     TOKENDANCE_EXCHANGE_URL: str = "https://tokendance.space/portal/api/v1/auth/keys"
+    #: TokenDance 充值会话 API（余额不足唤起充值并轮询到账）
+    TOKENDANCE_PAYMENT_BASE_URL: str = "https://tokendance.space/portal/api/v1"
     TOKENDANCE_APP_URL: str = "https://qqbot.sparkmaker.online/"
     TOKENDANCE_APP_NAME: str = "QBOT"
     TOKENDANCE_APPLICATION_ID: str = "01MA6XV8AX8Z2AAK4AVARVVCFR"

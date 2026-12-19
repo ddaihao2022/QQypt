@@ -97,8 +97,35 @@ AI_CREDIT_PURCHASE_ENABLED=false
 | 无恢复头但 HTTP 401/403 | 按 `reauthorize_api_key` 处理 | 引导重新授权 | 同上 |
 | 成功调用 | `last_used_at` 更新，清除恢复动作与详情 | — | — |
 
-说明：充值采用文档规定的用户确认后到账流程；当前接入在控制台提供充值入口与重试引导，不自动扣款或代替用户创建支付。
+说明：充值采用文档规定的用户确认后到账流程；系统不自动扣款，用户确认金额并完成支付后轮询到账并重试。
 TokenDance 端点 `429` 的额度语义以响应头为准，不把普通限流误判为周期额度耗尽。
+
+### 4.1 余额不足唤起充值并重试（TokenPay 必做第 3 项）
+
+对照 TokenPay 三项必做：① OAuth 授权获取 Key（第 3 节）；② 请求携带唯一 APP URL（第 2/4 节，`X-App-URL` 固定为 `https://qqbot.sparkmaker.online/`，与 OAuth `app_url` 一致）；③ 余额不足唤起充值并重试（本节）。
+
+当模型调用返回 `TokenDance-Recovery-Action: top_up_balance`：
+
+1. 后端记录恢复状态（`recovery_action=top_up_balance`、`status=action_required`），试跑结果/连接状态带出恢复动作；用户仍会收到清楚的余额不足提示，普通回答不扣 QBot 旧额度。
+2. 控制台「AI 对话」页橙色恢复横幅或连接卡片的「充值余额」，以及 BotAI 试跑失败提示里的「充值并重试」，会打开 `TokenDanceTopUp.vue` 充值弹窗；按用户选择金额（整数元，1–100000）调用后端创建充值会话：
+   - `POST https://tokendance.space/portal/api/v1/payment/sessions`，`Authorization: Bearer <当前用户的 TokenDance Key>`，body `{"amount": 10}`；
+   - 后端只回白名单字段：`id / amount / status / payment_url / alipay_url / expired_at / created_at / paid_at`，不返回 Key；前端不直接把 `payment_url` 当网页打开。
+3. **支付方式按 TokenDance Agent 支付文档：**
+   - PC 端用 `qrcode` 把 `payment_url`（聚合码内容，微信/支付宝可扫）渲染为二维码；
+   - 移动端只显示「打开支付宝支付」按钮（`alipay_url` 深链），不展示/打开 `payment_url`；缺失 `alipay_url` 时提示改用 PC 端扫码或稍后重试。
+4. 前端创建成功后每 **3 秒**轮询 `GET /api/v1/ai/tokendance/topup/sessions/{session_id}`（后端再调 TokenDance `GET /portal/api/v1/payment/sessions/{id}`，仍使用当前用户的 Key）；`pending` 只提示等待，`failed / closed / refunded` 明确说明未完成；以 `expired_at` 停止过期订单。
+5. **只有 `status == "paid"` 才视为到账**：后端清除 `top_up_balance` 恢复动作并把账号状态恢复 `connected`；弹窗显示充值成功。
+6. **重试原请求**：
+   - 在 BotAI「试跑」因余额不足失败时，弹窗到账后**自动重新执行同一句试跑问题**（`runTest` 或 `runStreamTest`，保留原输入）——这就是完整的「唤起充值 → 到账 → 重试原请求」演示闭环；
+   - 在「AI 对话」页充值到账后自动刷新连接状态，清除余额不足横幅；之后重新发起原 QQ 消息/新的调用即可成功。真实 QQ 会话的失败消息不会在无人工触发的情况下自动重发，避免重复回复群消息。
+
+接口（均需登录，用当前用户的授权 Key）：
+
+- `POST /api/v1/ai/tokendance/topup/sessions` body `{amount:int}`（1–100000）：创建充值会话；未连接/需重新授权/上游错误分别返回清晰 400/409/502。401/403 会标记 `reauthorize_api_key`。
+- `GET /api/v1/ai/tokendance/topup/sessions/{session_id}`：查询状态，`paid` 时清除 `top_up_balance`；订单号格式校验，不接受任意 URL（防 SSRF）。
+- 配置：`TOKENDANCE_PAYMENT_BASE_URL=https://tokendance.space/portal/api/v1`（测试可覆盖）。
+
+专项测试 `backend/tests/ai_tokendance_topup_test.py`（24 项）：金额校验、会话创建请求/鉴权/白名单响应、pending 不误清、paid 清除恢复、失败/退款/关闭不到账、401/403 标记重授权、未连接拦截、5xx/网络异常映射、非法订单号防 SSRF、重复查询幂等。
 
 ## 5. 接口一览
 
@@ -110,6 +137,8 @@ TokenDance 端点 `429` 的额度语义以响应头为准，不把普通限流�
 | `DELETE /api/v1/ai/tokendance` | 登录 | 断开本地授权并删除密文 |
 | `GET /api/v1/ai/tokendance/models?force_refresh=false` | 登录 | 公开模型目录中支持 `openai:chat-completions` 的模型；10 分钟进程缓存，失败用兜底列表 |
 | `GET /api/v1/ai/tokendance/pricing` | 登录 | 用成员账号 Key（优先 `TOKENDANCE_MEMBER_API_KEY`，否则已连接用户 Key）查询实时分润价目 Markdown |
+| `POST /api/v1/ai/tokendance/topup/sessions` | 登录 | 用当前用户 TokenDance Key 创建充值会话（`amount` 为 1–100000 整数元），返回收款码内容/支付宝深链 |
+| `GET /api/v1/ai/tokendance/topup/sessions/{session_id}` | 登录 | 查询充值订单；`paid` 时清除 `top_up_balance` 恢复动作；前端约每 3 秒轮询 |
 | `GET /api/v1/ai/overview` | 登录 | 机器人列表，新增每台 `ai_source` 字段供界面展示 |
 | `GET /api/v1/ai/packs` / `POST .../buy` | 登录 | 旧额度购买已停用：分别返回 `[]` / 410 |
 
