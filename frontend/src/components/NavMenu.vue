@@ -29,6 +29,7 @@
       <a-menu-item key="/ai">TokenDance 与对话</a-menu-item>
       <a-menu-item key="/ai/knowledge">知识库</a-menu-item>
       <a-menu-item key="/ai/knowledge/report">知识报表</a-menu-item>
+      <a-menu-item key="/ai/knowledge/gaps">知识盲区</a-menu-item>
     </a-sub-menu>
 
     <a-sub-menu key="billing">

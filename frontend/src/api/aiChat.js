@@ -111,6 +111,15 @@ export const aiChatApi = {
     return api.delete(`/v1/ai/logs/${logId}/feedback`)
   },
 
+  // ===== 知识盲区雷达：聚合+列表、状态更新 =====
+  listGaps(params) {
+    // silent：后端未上线或暂无数据时由页面自己展示空态/错误提示，不弹全局报错
+    return api.get('/v1/ai/knowledge/gaps', { params, silent: true })
+  },
+  updateGapStatus(id, data) {
+    return api.patch(`/v1/ai/knowledge/gaps/${id}`, data)
+  },
+
   // ===== 账号额度 =====
   account() {
     return api.get('/v1/ai/account')
