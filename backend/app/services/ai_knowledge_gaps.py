@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ai_chat import AIKnowledgeGap
@@ -198,7 +198,7 @@ async def aggregate(
                 AIKnowledgeGap.bot_id,
                 func.count(AIKnowledgeGap.id),
                 func.sum(
-                    func.case((AIKnowledgeGap.status == "open", 1), else_=0)
+                    case((AIKnowledgeGap.status == "open", 1), else_=0)
                 ),
             )
             .where(*cond)
