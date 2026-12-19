@@ -13,6 +13,7 @@ from app.api.v1.endpoints import (
     chat,
     events,
     functions,
+    handoff,
     insights,
     keywords,
     openapi,
@@ -62,6 +63,7 @@ api_v1_router.include_router(billing.router, prefix="/billing", tags=["资金"])
 api_v1_router.include_router(agent_center.router, prefix="/agent", tags=["代理中心"])
 # AI 对话：配置挂在 /bots/{id}/ai，额度挂在 /ai/*，所以这里不加统一前缀
 api_v1_router.include_router(ai_chat.router, tags=["AI 对话"])
+api_v1_router.include_router(handoff.router, tags=["AI 人工接管"])
 api_v1_router.include_router(tokendance.router, tags=["TokenDance"])
 
 # 支付渠道回调：不登录，靠签名自证（易支付异步通知 / 同步跳回）

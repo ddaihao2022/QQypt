@@ -197,6 +197,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { parseServerTime } from '@/utils/time'
 import { message } from 'ant-design-vue'
 import { LeftOutlined, ReloadOutlined } from '@ant-design/icons-vue'
@@ -208,6 +209,7 @@ import { useAuthStore } from '@/stores/auth'
 
 const bots = ref([])
 const botId = ref(null)
+const route = useRoute()
 const auth = useAuthStore()
 // all = 群聊 + 单聊混在一个列表里；后两个是只看某一类
 const scene = ref('all')
@@ -289,14 +291,45 @@ const copy = async (text) => {
   }
 }
 
+const openDeepLinkConversation = async (target, qScene) => {
+  if (!target) return
+  const hit = conversations.value.find(
+    (c) => c.target === target && (!qScene || c.scene === qScene)
+  )
+  if (hit) {
+    await openConversation(hit)
+    return
+  }
+  if (qScene) {
+    // 刚触发人工接管、会话列表分页尚未刷新到这条时，也能按链接直接打开线程
+    await openConversation({
+      scene: qScene,
+      target,
+      target_label: target.slice(0, 8),
+      unread_count: 0,
+    })
+  }
+}
+
 const loadBots = async () => {
   try {
     const res = await botsApi.list({ limit: 100 })
     bots.value = res.data?.bots || []
     const saved = Number(localStorage.getItem('ypt.currentBotId') || 0)
-    const hit = bots.value.find((b) => b.id === saved)
+    const qBotId = Number(route?.query?.bot_id || 0)
+    const qScene = String(route?.query?.scene || '')
+    const qTarget = String(route?.query?.target || '')
+    if (['group', 'c2c', 'channel'].includes(qScene)) scene.value = qScene
+    const hit = bots.value.find((b) => b.id === qBotId) || bots.value.find((b) => b.id === saved)
     botId.value = (hit || bots.value[0])?.id || null
-    if (botId.value) await reloadConversations()
+    if (qBotId && hit) localStorage.setItem('ypt.currentBotId', String(botId.value))
+    if (botId.value) {
+      await reloadConversations()
+      if (hit && qBotId === hit.id && qTarget) {
+        await nextTick()
+        await openDeepLinkConversation(qTarget, qScene)
+      }
+    }
   } catch (e) {
     /* ignore */
   }

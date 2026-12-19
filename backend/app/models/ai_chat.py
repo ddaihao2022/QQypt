@@ -455,3 +455,35 @@ class TokenDanceOAuthState(Base):
     callback_url = Column(String(500), nullable=False)
     expires_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class AIHandoffConfig(Base):
+    """机器人级人工接管与通知配置（飞书自定义机器人 webhook + 邮件）。"""
+
+    __tablename__ = "ai_handoff_configs"
+    __table_args__ = (
+        UniqueConstraint("bot_id", name="uq_ai_handoff_bot"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    bot_id = Column(
+        Integer, ForeignKey("bots.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    enabled = Column(Boolean, default=False, nullable=False)
+    #: 飞书自定义机器人 webhook 完整地址；含 access token，必须加密保存
+    feishu_webhook_encrypted = Column(Text, default="", nullable=False)
+    #: 可选：飞书机器人「签名校验」密钥；加密保存
+    feishu_secret_encrypted = Column(Text, default="", nullable=False)
+    #: 接收通知的邮箱，多个用英文/中文逗号或分号分隔
+    emails = Column(String(1000), default="", nullable=False)
+    #: 用户消息命中这些词直接转人工；留空用内置默认词
+    keywords = Column(String(1000), default="", nullable=False)
+    #: 是否让 AI 判断并在需要人工时输出标记（关闭后只按显式关键词触发）
+    ai_detect_enabled = Column(Boolean, default=True, nullable=False)
+    reply_text = Column(
+        String(500),
+        default="这个问题需要人工同事进一步处理，我已经帮您转给人工，请稍等。",
+        nullable=False,
+    )
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

@@ -29,6 +29,7 @@ from app.models.ai_chat import (
     AIKnowledgeChunk,
     AIKnowledgeFAQ,
     AIKnowledgeFile,
+    AIHandoffConfig,
     AIModel,
     AIUsageLog,
     BotAIConfig,
@@ -108,6 +109,7 @@ __all__ = [
     "AccountQuota",
     # AI 对话
     "AIModel",
+    "AIHandoffConfig",
     "AICreditPack",
     "AICreditAccount",
     "AICreditLog",

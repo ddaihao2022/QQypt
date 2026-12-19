@@ -13,6 +13,16 @@ export const aiChatApi = {
   test(botId, text) {
     return api.post(`/v1/bots/${botId}/ai/test`, { text })
   },
+  // ===== 人工接管与通知（飞书机器人 / 邮件）=====
+  getHandoff(botId) {
+    return api.get(`/v1/bots/${botId}/ai/handoff`)
+  },
+  saveHandoff(botId, data) {
+    return api.put(`/v1/bots/${botId}/ai/handoff`, data)
+  },
+  testHandoff(botId) {
+    return api.post(`/v1/bots/${botId}/ai/handoff/test`)
+  },
 
   // ===== 人设与知识库 =====
   personas() {

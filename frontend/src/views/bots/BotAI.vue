@@ -320,6 +320,113 @@
         </a-form>
       </a-card>
 
+      <a-card :bordered="false" class="section">
+        <template #title>
+          <span>人工接管通知</span>
+          <a-tag v-if="handoff.enabled" color="green" style="margin-left: 8px">已开启</a-tag>
+          <a-tag v-else color="default" style="margin-left: 8px">未开启</a-tag>
+        </template>
+        <template #extra>
+          <span class="hint">AI 需要人工或用户要求人工时，通知飞书机器人 / 邮箱，到「会话」页手动回复</span>
+        </template>
+
+        <a-alert
+          v-if="handoff.enabled"
+          type="info"
+          show-icon
+          class="credit-alert"
+          message="人工接管已开启"
+          description="用户消息命中关键词时直接转人工（不调用 AI）；AI 判断需要人工时会拦截自动答案，不把 AI 草稿发给用户。通知含用户原问题、AI 草稿和会话直达链接；同一会话 5 分钟内不重复通知。为保证判断准确，开启后单聊的流式回复会改为完整缓冲后一次发出。"
+        />
+
+        <a-form layout="vertical">
+          <a-form-item label="启用人工接管通知">
+            <a-switch v-model:checked="handoffForm.enabled" />
+            <span class="hint">至少配置一个通知渠道；关闭时不影响普通 AI 回答</span>
+          </a-form-item>
+
+          <a-divider orientation="left">飞书机器人（自定义机器人 Webhook）</a-divider>
+          <a-form-item label="Webhook 地址">
+            <a-input
+              v-model:value="handoffForm.feishu_webhook"
+              :placeholder="handoff.feishu_configured ? `已配置 ${handoff.feishu_webhook_hint}；留空保持不变，输入新地址可替换` : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'"
+              @change="handoffForm.clear_feishu_webhook = false"
+            />
+            <span class="hint">
+              飞书群 → 设置 → 群机器人 → 添加自定义机器人。只接受飞书 / Lark 官方 HTTPS 地址，加密保存且不回显完整地址。
+            </span>
+            <a-checkbox
+              v-if="handoff.feishu_configured"
+              v-model:checked="handoffForm.clear_feishu_webhook"
+              style="margin-top: 6px"
+            >
+              清除已保存的飞书 Webhook
+            </a-checkbox>
+          </a-form-item>
+          <a-form-item label="签名校验密钥（可选）">
+            <a-input-password
+              v-model:value="handoffForm.feishu_secret"
+              :placeholder="handoff.feishu_secret_configured ? '已配置签名密钥；留空保持不变，输入新密钥可替换' : '飞书机器人开启签名校验时填写'"
+              @change="handoffForm.clear_feishu_secret = false"
+            />
+            <span class="hint">与飞书自定义机器人安全设置里的签名密钥一致；加密保存，不回显。</span>
+            <a-checkbox
+              v-if="handoff.feishu_secret_configured"
+              v-model:checked="handoffForm.clear_feishu_secret"
+              style="margin-top: 6px"
+            >
+              清除已保存的签名密钥
+            </a-checkbox>
+          </a-form-item>
+
+          <a-divider orientation="left">邮件通知</a-divider>
+          <a-form-item label="通知邮箱">
+            <a-input
+              v-model:value="handoffForm.emails"
+              placeholder="owner@example.com, ops@example.com（多个用逗号或分号分隔）"
+            />
+            <span class="hint">
+              通过 QBot 平台 SMTP 发信（当前{{ handoff.smtp_configured ? '已配置' : '未配置，邮件渠道暂不可用，可先使用飞书' }}）。
+            </span>
+          </a-form-item>
+
+          <a-divider orientation="left">触发与接管回复</a-divider>
+          <a-form-item label="转人工关键词（可选）">
+            <a-textarea
+              v-model:value="handoffForm.keywords"
+              :rows="2"
+              :placeholder="`留空使用内置默认：${handoff.default_keywords}`"
+            />
+            <span class="hint">逗号 / 分号 / 换行分隔；用户消息包含任一词时跳过 AI 直接通知人工并回复下面的接管话术。</span>
+          </a-form-item>
+          <a-form-item label="让 AI 判断是否需要人工">
+            <a-switch v-model:checked="handoffForm.ai_detect_enabled" />
+            <span class="hint">开启后 AI 遇到无法可靠回答、投诉纠纷、退款、账号申诉等问题会输出内部标记，由 QBot 转为人工接管。</span>
+          </a-form-item>
+          <a-form-item label="接管时回复用户的话术">
+            <a-textarea
+              v-model:value="handoffForm.reply_text"
+              :rows="2"
+              :maxlength="500"
+              show-count
+              :placeholder="handoff.default_reply_text"
+            />
+          </a-form-item>
+
+          <a-space wrap>
+            <a-button type="primary" :loading="handoffSaving" @click="saveHandoff">保存人工接管配置</a-button>
+            <a-button
+              :loading="handoffTesting"
+              :disabled="!handoff.feishu_configured && !handoff.emails"
+              @click="testHandoff"
+            >
+              发送测试通知
+            </a-button>
+            <span class="hint">测试通知不写会话、不回复用户；请先保存配置再测试。</span>
+          </a-space>
+        </a-form>
+      </a-card>
+
       <a-card :bordered="false" class="section" ref="testCard">
         <template #title>试跑</template>
         <template #extra>
@@ -374,6 +481,20 @@
               </template>
             </a-descriptions-item>
           </a-descriptions>
+
+          <a-alert
+            v-if="testResult && testResult.handoff_required"
+            type="warning"
+            show-icon
+            class="handoff-preview-alert"
+            :message="testResult.handoff_reason === 'keyword'
+              ? `试跑命中转人工关键词「${testResult.handoff_keyword}」：正式调用会跳过 AI，直接通知人工并回复接管话术。`
+              : '试跑判断需要人工：正式调用会通知人工并回复接管话术，下面的 AI 草稿不会发给用户。'"
+          >
+            <template v-if="testResult.handoff_draft" #description>
+              AI 草稿（仅供人工参考）：{{ testResult.handoff_draft }}
+            </template>
+          </a-alert>
 
           <a-alert
             v-if="testResult && !testResult.ok"
@@ -478,6 +599,32 @@ const tdStatus = reactive({
   recovery_message: '',
   key_hint: '',
 })
+const handoff = reactive({
+  enabled: false,
+  feishu_configured: false,
+  feishu_webhook_hint: '',
+  feishu_secret_configured: false,
+  emails: '',
+  keywords: '',
+  default_keywords: '',
+  ai_detect_enabled: true,
+  reply_text: '',
+  default_reply_text: '',
+  smtp_configured: false,
+})
+const handoffForm = reactive({
+  enabled: false,
+  feishu_webhook: '',
+  clear_feishu_webhook: false,
+  feishu_secret: '',
+  clear_feishu_secret: false,
+  emails: '',
+  keywords: '',
+  ai_detect_enabled: true,
+  reply_text: '',
+})
+const handoffSaving = ref(false)
+const handoffTesting = ref(false)
 const testInput = ref('')
 const testResult = ref(null)
 const testCard = ref(null)
@@ -652,14 +799,90 @@ const sceneList = computed({
   },
 })
 
+function applyHandoffStatus(data) {
+  const d = data || {}
+  Object.assign(handoff, {
+    enabled: !!d.enabled,
+    feishu_configured: !!d.feishu_configured,
+    feishu_webhook_hint: d.feishu_webhook_hint || '',
+    feishu_secret_configured: !!d.feishu_secret_configured,
+    emails: d.emails || '',
+    keywords: d.keywords || '',
+    default_keywords: d.default_keywords || '',
+    ai_detect_enabled: d.ai_detect_enabled !== false,
+    reply_text: d.reply_text || '',
+    default_reply_text: d.default_reply_text || '',
+    smtp_configured: !!d.smtp_configured,
+  })
+  Object.assign(handoffForm, {
+    enabled: !!d.enabled,
+    feishu_webhook: '',
+    clear_feishu_webhook: false,
+    feishu_secret: '',
+    clear_feishu_secret: false,
+    emails: d.emails || '',
+    keywords: d.keywords || '',
+    ai_detect_enabled: d.ai_detect_enabled !== false,
+    reply_text: d.reply_text || d.default_reply_text || '',
+  })
+}
+
+async function saveHandoff() {
+  if (handoffSaving.value) return
+  handoffSaving.value = true
+  try {
+    const webhook = (handoffForm.feishu_webhook || '').trim()
+    const secret = (handoffForm.feishu_secret || '').trim()
+    const resp = await aiChatApi.saveHandoff(botId, {
+      enabled: handoffForm.enabled,
+      // 留空表示保留已保存的密文；清除需要显式勾选
+      feishu_webhook: webhook || null,
+      clear_feishu_webhook: !!handoffForm.clear_feishu_webhook,
+      feishu_secret: secret || null,
+      clear_feishu_secret: !!handoffForm.clear_feishu_secret,
+      emails: handoffForm.emails || '',
+      keywords: handoffForm.keywords || '',
+      ai_detect_enabled: handoffForm.ai_detect_enabled !== false,
+      reply_text: handoffForm.reply_text || '',
+    })
+    applyHandoffStatus(resp?.data)
+    message.success(handoff.enabled ? '人工接管配置已保存并启用' : '人工接管配置已保存')
+  } catch (e) {
+    message.error(detailText(e?.response?.data?.detail) || e?.message || '保存人工接管配置失败')
+  } finally {
+    handoffSaving.value = false
+  }
+}
+
+const handoffChannelLabel = (channel) => (channel === 'feishu' ? '飞书' : channel === 'email' ? '邮件' : channel)
+
+async function testHandoff() {
+  if (handoffTesting.value) return
+  handoffTesting.value = true
+  try {
+    const resp = await aiChatApi.testHandoff(botId)
+    const results = Array.isArray(resp?.data?.results) ? resp.data.results : []
+    const summary = results
+      .map((r) => `${handoffChannelLabel(r.channel)}：${r.ok ? '成功' : r.message || '失败'}`)
+      .join('；')
+    if (resp?.data?.ok) message.success(`测试通知已发送（${summary || '全部成功'}）`)
+    else message.error(`测试通知未全部成功（${summary || '没有渠道返回结果'}）`)
+  } catch (e) {
+    message.error(detailText(e?.response?.data?.detail) || e?.message || '发送测试通知失败')
+  } finally {
+    handoffTesting.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   try {
-    const [cfgResp, tdResp, tdModelsResp, personaResp] = await Promise.all([
+    const [cfgResp, tdResp, tdModelsResp, personaResp, handoffResp] = await Promise.all([
       aiChatApi.getConfig(botId),
       aiChatApi.tokendanceStatus().catch(() => null),
       aiChatApi.tokendanceModels().catch(() => null),
       aiChatApi.personas(),
+      aiChatApi.getHandoff(botId).catch(() => null),
     ])
     Object.assign(form, cfgResp.data)
     // 产品已用 TokenDance 替代 QBot AI 额度：控制台保存时统一走 TokenDance
@@ -685,6 +908,7 @@ async function load() {
         tdDefaultModel.value
     }
     personas.value = personaResp.data || []
+    if (handoffResp?.data) applyHandoffStatus(handoffResp.data)
   } finally {
     loading.value = false
   }
@@ -892,6 +1116,10 @@ async function runStreamTest() {
             rerank_used: !!evt.rerank_used,
             retrieval_ms: evt.retrieval_ms ?? 0,
             provider: evt.provider || 'tokendance',
+            handoff_required: !!evt.handoff_required,
+            handoff_reason: evt.handoff_reason || '',
+            handoff_keyword: evt.handoff_keyword || '',
+            handoff_draft: evt.handoff_draft || '',
           }
         } else if (evt.type === 'done') {
           // 结束后交给上面的统计表 + 正文块显示，避免两处重复
@@ -903,6 +1131,10 @@ async function runStreamTest() {
             model: '',
             model_code: '',
             provider: meta.provider || 'tokendance',
+            handoff_required: !!meta.handoff_required,
+            handoff_reason: meta.handoff_reason || '',
+            handoff_keyword: meta.handoff_keyword || '',
+            handoff_draft: meta.handoff_draft || '',
             tokens_in: evt.tokens_in || 0,
             tokens_out: evt.tokens_out || 0,
             cost_tokens:
@@ -942,6 +1174,9 @@ onMounted(load)
 }
 .credit-alert {
   margin-bottom: 16px;
+}
+.handoff-preview-alert {
+  margin-top: 12px;
 }
 .section {
   margin-bottom: 16px;

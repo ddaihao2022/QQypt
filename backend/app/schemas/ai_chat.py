@@ -78,6 +78,29 @@ class AITestOut(BaseModel):
     provider: str = "tokendance"
     #: TokenDance 调用失败时的恢复动作：top_up_balance / reauthorize_api_key / api_key_quota
     recovery_action: str = ""
+    #: 试跑是否触发人工接管（不会真的发送通知）；正式调用会通知人工并回复接管话术
+    handoff_required: bool = False
+    handoff_reason: str = ""
+    handoff_keyword: str = ""
+    handoff_draft: str = ""
+
+
+class AIHandoffUpdateIn(BaseModel):
+    """机器人级人工接管/通知配置更新。
+
+    飞书 webhook 与签名密钥不会回显明文：``None`` 表示保留已存值，空字符串表示清除；
+    如需明确清空可分别传 ``clear_feishu_webhook`` / ``clear_feishu_secret``。
+    """
+
+    enabled: bool = False
+    feishu_webhook: str | None = None
+    clear_feishu_webhook: bool = False
+    feishu_secret: str | None = None
+    clear_feishu_secret: bool = False
+    emails: str = ""
+    keywords: str = ""
+    ai_detect_enabled: bool = True
+    reply_text: str = ""
 
 
 class AIModelOut(BaseModel):

@@ -42,7 +42,7 @@ from app.models.ai_chat import (
     AIUsageLog,
     BotAIConfig,
 )
-from app.services import ai_credits, tokendance
+from app.services import ai_credits, ai_handoff, tokendance
 from app.services.http_pool import get_http_client
 
 logger = logging.getLogger(__name__)
@@ -324,6 +324,17 @@ async def _answer_cache_key(
             ).where(AIKnowledgeFAQ.bot_id == bot_id)
         )
     ).one()
+    handoff_cfg = await ai_handoff.load_config(session, bot_id)
+    if handoff_cfg is not None and handoff_cfg.enabled:
+        handoff_sig = (
+            True,
+            bool(handoff_cfg.ai_detect_enabled),
+            handoff_cfg.keywords or "",
+            handoff_cfg.reply_text or "",
+            repr(handoff_cfg.updated_at),
+        )
+    else:
+        handoff_sig = ("off",)
     state = (
         int(bot_id),
         normalized,
@@ -349,6 +360,7 @@ async def _answer_cache_key(
         file_sig,
         tuple(int(value or 0) for value in chunk_row),
         tuple(int(value or 0) for value in faq_row),
+        handoff_sig,
     )
     return hashlib.sha256(repr(state).encode("utf-8")).hexdigest()
 
@@ -507,7 +519,10 @@ async def build_system_text(
 
 
 async def build_system_prompt(
-    session: AsyncSession, cfg: BotAIConfig, query: str = ""
+    session: AsyncSession,
+    cfg: BotAIConfig,
+    query: str = "",
+    handoff: Any = None,
 ):
     """带上知识库的完整系统提示词，同时返回本次检索/注入的知识上下文。
 
@@ -576,6 +591,10 @@ async def build_system_prompt(
             MAX_SYSTEM_CHARS,
         )
         text = text[:MAX_SYSTEM_CHARS] + "\n\n（资料过长，已截断）"
+    # 人工接管判断规则放在截断之后，避免长知识库把关键规则裁掉
+    instruction = ai_handoff.prompt_instruction(handoff)
+    if instruction:
+        text = text + instruction
     return text, context
 
 
@@ -890,6 +909,41 @@ async def answer(
     if len(content) > limit_chars:
         content = content[:limit_chars]
 
+    # 显式要求人工/命中转人工关键词：不依赖模型是否可用，直接通知人工并回复接管话术
+    handoff_cfg = await ai_handoff.load_config(session, bot.id)
+    handoff_keyword = ai_handoff.match_keyword(handoff_cfg, content)
+    if handoff_keyword and ai_handoff.config_has_channel(handoff_cfg):
+        extra_key = _hkey(bot.id, msg.scene, msg.user_openid or msg.group_openid)
+        extra_turns = int(cfg.context_turns or 0)
+        extra_history = _history_of(extra_key, extra_turns)
+        handoff_reply = await ai_handoff.trigger_handoff(
+            session, bot, msg, handoff_cfg,
+            question=content, draft="", reason="keyword", keyword=handoff_keyword,
+        )
+        ai_credits.log_usage(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            event_id=msg.event_id,
+            scene=msg.scene,
+            model_code=(cfg.model_code or "handoff")[:40],
+            tokens_in=0,
+            tokens_out=0,
+            cost_tokens=0,
+            latency_ms=0,
+            ok=True,
+            error=None,
+            asker=msg.user_openid,
+            question=content,
+            answer=handoff_reply,
+            streamed=False,
+        )
+        _remember(extra_key, content, handoff_reply, extra_turns)
+        greeting = (cfg.greeting or "").strip()
+        if greeting and not extra_history:
+            handoff_reply = f"{greeting}\n{handoff_reply}"
+        return ("text", handoff_reply)
+
     try:
         model = await _resolve_chat_model(session, bot, cfg)
     except tokendance.TokenDanceError as exc:
@@ -993,7 +1047,7 @@ async def answer(
             # 缓存文本碰到新增过滤词：淘汰旧项，重新生成一遍过最新过滤规则
             _answer_cache_drop(cache_key)
 
-    system_prompt, knowledge = await build_system_prompt(session, cfg, content)
+    system_prompt, knowledge = await build_system_prompt(session, cfg, content, handoff=handoff_cfg)
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
         *history,
@@ -1044,6 +1098,40 @@ async def answer(
             result,
         )
         return ("text", failure_reply)
+
+    # AI 自己判断需要人工：不把 AI 草稿发给用户，通知人工带草稿作为参考
+    cleaned_ai, need_handoff, handoff_reason = ai_handoff.should_handoff_ai(handoff_cfg, result)
+    if need_handoff and ai_handoff.config_has_channel(handoff_cfg):
+        handoff_reply = await ai_handoff.trigger_handoff(
+            session, bot, msg, handoff_cfg,
+            question=content, draft=cleaned_ai, reason=handoff_reason,
+        )
+        if is_tokendance:
+            await tokendance.mark_success(session, bot.user_id)
+        ai_credits.log_usage(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            event_id=msg.event_id,
+            scene=msg.scene,
+            model_code=model.code,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost_tokens=0,
+            latency_ms=latency,
+            ok=True,
+            error=None,
+            asker=msg.user_openid,
+            question=content,
+            answer=handoff_reply,
+            streamed=False,
+            **_kb_log_fields(knowledge),
+        )
+        _remember(key, content, handoff_reply, turns)
+        greeting = (cfg.greeting or "").strip()
+        if greeting and not history:
+            handoff_reply = f"{greeting}\n{handoff_reply}"
+        return ("text", handoff_reply)
 
     weight = int(model.output_weight or 3)
     cost = max(1, tokens_in + tokens_out * weight)
@@ -1159,6 +1247,28 @@ async def preview(
     if cfg is None:
         return {"ok": False, "error": "这台机器人还没配置 AI 对话", "answer": ""}
 
+    handoff_cfg = await ai_handoff.load_config(session, bot.id)
+    query = (text or "").strip()
+    handoff_keyword = ai_handoff.match_keyword(handoff_cfg, query)
+    if handoff_keyword and ai_handoff.config_has_channel(handoff_cfg):
+        return {
+            "ok": True,
+            "answer": ai_handoff.reply_text_of(handoff_cfg),
+            "error": "",
+            "provider": "tokendance",
+            "recovery_action": "",
+            "handoff_required": True,
+            "handoff_reason": "keyword",
+            "handoff_keyword": handoff_keyword,
+            "handoff_draft": "",
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_tokens": 0,
+            "latency_ms": 0,
+            "system_prompt": "",
+            "citations": [],
+        }
+
     try:
         model = await _resolve_chat_model(session, bot, cfg)
     except tokendance.TokenDanceError as exc:
@@ -1179,8 +1289,7 @@ async def preview(
     is_tokendance = tokendance.is_tokendance_model(model)
     provider = "tokendance" if is_tokendance else "platform"
 
-    query = (text or "").strip()
-    system_prompt, knowledge = await build_system_prompt(session, cfg, query)
+    system_prompt, knowledge = await build_system_prompt(session, cfg, query, handoff=handoff_cfg)
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": query[: int(cfg.max_input_chars or 500)]},
@@ -1205,11 +1314,21 @@ async def preview(
                     recovery_action, model_id=model.code
                 )
     answer_text = result if ok else ""
+    handoff_required = False
+    handoff_reason = ""
+    handoff_keyword = ""
+    handoff_draft = ""
     citations: list[dict] = []
     if ok:
-        answer_text, citations = _attach_answer_sources(
-            answer_text, knowledge, enabled=_citation_output_enabled(cfg)
-        )
+        cleaned_ai, need_handoff, handoff_reason = ai_handoff.should_handoff_ai(handoff_cfg, result)
+        if need_handoff and ai_handoff.config_has_channel(handoff_cfg):
+            handoff_required = True
+            handoff_draft = cleaned_ai[:1200]
+            answer_text = ai_handoff.reply_text_of(handoff_cfg)
+        else:
+            answer_text, citations = _attach_answer_sources(
+                cleaned_ai, knowledge, enabled=_citation_output_enabled(cfg)
+            )
     return {
         "ok": ok,
         "answer": answer_text,
@@ -1218,6 +1337,10 @@ async def preview(
         "model_code": model.code,
         "provider": provider,
         "recovery_action": recovery_action,
+        "handoff_required": handoff_required,
+        "handoff_reason": handoff_reason,
+        "handoff_keyword": handoff_keyword,
+        "handoff_draft": handoff_draft,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "cost_tokens": (
@@ -1383,6 +1506,38 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
     if len(content) > limit_chars:
         content = content[:limit_chars]
 
+    # 显式人工关键词：不调用上游模型，直接接管并通知（后台投递不阻塞）
+    handoff_cfg = await ai_handoff.load_config(session, bot.id)
+    handoff_keyword = ai_handoff.match_keyword(handoff_cfg, content)
+    if handoff_keyword and ai_handoff.config_has_channel(handoff_cfg):
+        extra_key = _hkey(bot.id, msg.scene, msg.user_openid or msg.group_openid)
+        extra_turns = int(cfg.context_turns or 0)
+        handoff_reply = await ai_handoff.trigger_handoff(
+            session, bot, msg, handoff_cfg,
+            question=content, draft="", reason="keyword", keyword=handoff_keyword,
+        )
+        ai_credits.log_usage(
+            session,
+            user_id=bot.user_id,
+            bot_id=bot.id,
+            event_id=msg.event_id,
+            scene=msg.scene,
+            model_code=(cfg.model_code or "handoff")[:40],
+            tokens_in=0,
+            tokens_out=0,
+            cost_tokens=0,
+            latency_ms=0,
+            ok=True,
+            error=None,
+            asker=msg.user_openid,
+            question=content,
+            answer=handoff_reply,
+            streamed=True,
+        )
+        _remember(extra_key, content, handoff_reply, extra_turns)
+        yield ("fallback", handoff_reply)
+        return
+
     try:
         model = await _resolve_chat_model(session, bot, cfg)
     except tokendance.TokenDanceError as exc:
@@ -1478,7 +1633,7 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
                 yield ("done", (0, 0, cached.final_text))
                 return
             _answer_cache_drop(cache_key)
-    system_prompt, knowledge = await build_system_prompt(session, cfg, content)
+    system_prompt, knowledge = await build_system_prompt(session, cfg, content, handoff=handoff_cfg)
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
         *prior_history,
@@ -1495,6 +1650,12 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
     filters = await load_filters(session, bot.id)
     risk_level = "none"
     risk_reason: str | None = None
+    buffer_handoff = bool(
+        handoff_cfg is not None
+        and handoff_cfg.enabled
+        and handoff_cfg.ai_detect_enabled
+        and ai_handoff.config_has_channel(handoff_cfg)
+    )
 
     async for kind, data in stream_complete(model, messages, cfg):
         if kind == "delta":
@@ -1552,7 +1713,8 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
                 )
                 yield ("blocked", hit)
                 return
-            yield ("delta", data)
+            if not buffer_handoff:
+                yield ("delta", data)
         elif kind == "done":
             tokens_in, tokens_out, _full = data
         else:  # error
@@ -1595,6 +1757,42 @@ async def stream_answer(session: AsyncSession, bot: Any, msg: Any):
     if not raw_text:
         yield ("error", "上游没有返回任何内容")
         return
+
+    if buffer_handoff:
+        cleaned_ai, need_handoff, handoff_reason = ai_handoff.should_handoff_ai(handoff_cfg, raw_text)
+        if need_handoff:
+            handoff_reply = await ai_handoff.trigger_handoff(
+                session, bot, msg, handoff_cfg,
+                question=content, draft=cleaned_ai, reason=handoff_reason,
+            )
+            latency_h = int((time.perf_counter() - started) * 1000)
+            if is_tokendance:
+                await tokendance.mark_success(session, bot.user_id)
+            ai_credits.log_usage(
+                session,
+                user_id=bot.user_id,
+                bot_id=bot.id,
+                event_id=msg.event_id,
+                scene=msg.scene,
+                model_code=model.code,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost_tokens=0,
+                latency_ms=latency_h,
+                ok=True,
+                error=None,
+                asker=msg.user_openid,
+                question=content,
+                answer=handoff_reply,
+                streamed=True,
+                **_kb_log_fields(knowledge),
+            )
+            _remember(key, content, handoff_reply, turns)
+            yield ("fallback", handoff_reply)
+            return
+        raw_text = cleaned_ai
+        # 为保证标记判断准确，开启人工接管的机器人会缓冲完整回答后再一次性发出
+        yield ("delta", raw_text)
 
     # 收尾统一处理替换类词：中途只判 block，替换放最后一片（replace 模式会覆盖前面的原样）
     scanned, risk_level, risk_reason = scan(raw_text, filters)
@@ -1683,6 +1881,29 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
         yield ("error", "这台机器人还没配置 AI 对话")
         return
 
+    handoff_cfg = await ai_handoff.load_config(session, bot.id)
+    query = (text or "").strip()
+    handoff_keyword = ai_handoff.match_keyword(handoff_cfg, query)
+    if handoff_keyword and ai_handoff.config_has_channel(handoff_cfg):
+        from app.services.knowledge_rag import KnowledgeContext
+
+        reply = ai_handoff.reply_text_of(handoff_cfg)
+        yield ("delta", reply)
+        yield (
+            "meta",
+            {
+                "citations": [],
+                "provider": "tokendance",
+                "handoff_required": True,
+                "handoff_reason": "keyword",
+                "handoff_keyword": handoff_keyword,
+                "handoff_draft": "",
+                **KnowledgeContext().meta(),
+            },
+        )
+        yield ("done", (0, 0, reply))
+        return
+
     try:
         model = await _resolve_chat_model(session, bot, cfg)
     except tokendance.TokenDanceError as exc:
@@ -1693,8 +1914,7 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
         return
     is_tokendance = tokendance.is_tokendance_model(model)
 
-    query = (text or "").strip()
-    system_prompt, knowledge = await build_system_prompt(session, cfg, query)
+    system_prompt, knowledge = await build_system_prompt(session, cfg, query, handoff=handoff_cfg)
     messages = [
         {"role": "system", "content": system_prompt},
         {
@@ -1702,10 +1922,20 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
             "content": query[: int(cfg.max_input_chars or 500)],
         },
     ]
+    buffer_handoff = bool(
+        handoff_cfg is not None
+        and handoff_cfg.enabled
+        and handoff_cfg.ai_detect_enabled
+        and ai_handoff.config_has_channel(handoff_cfg)
+    )
+    collected: list[str] = []
     async for event in stream_complete(model, messages, cfg):
         kind, data = event
         if kind == "delta":
-            yield event
+            if buffer_handoff:
+                collected.append(str(data))
+            else:
+                yield event
         elif kind == "error":
             error_text = str(data)
             if is_tokendance:
@@ -1721,11 +1951,33 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
                 await tokendance.mark_success(session, bot.user_id)
                 await session.commit()
             tokens_in, tokens_out, raw_text = data
-            final_text, citations = _attach_answer_sources(
-                str(raw_text).strip(),
-                knowledge,
-                enabled=_citation_output_enabled(cfg),
-            )
+            handoff_required = False
+            handoff_reason = ""
+            handoff_draft = ""
+            if buffer_handoff:
+                # done 里的 raw_text 已含完整内容；collected 仅用于兜底
+                raw_text = str(raw_text).strip() or "".join(collected).strip()
+                cleaned_ai, need_handoff, handoff_reason = ai_handoff.should_handoff_ai(
+                    handoff_cfg, str(raw_text)
+                )
+                if need_handoff:
+                    handoff_required = True
+                    handoff_draft = cleaned_ai[:1200]
+                    final_text = ai_handoff.reply_text_of(handoff_cfg)
+                    citations: list[dict] = []
+                else:
+                    final_text, citations = _attach_answer_sources(
+                        cleaned_ai,
+                        knowledge,
+                        enabled=_citation_output_enabled(cfg),
+                    )
+                yield ("delta", final_text)
+            else:
+                final_text, citations = _attach_answer_sources(
+                    str(raw_text).strip(),
+                    knowledge,
+                    enabled=_citation_output_enabled(cfg),
+                )
             # 先推 meta（结构化来源快照），再推 done（最终全文；开启引用时含来源脚注）。
             # 旧消费端只识别 delta/done/error 时会忽略 meta，不影响兼容。
             yield (
@@ -1733,6 +1985,10 @@ async def stream_preview(session: AsyncSession, bot: Any, text: str):
                 {
                     "citations": citations,
                     "provider": "tokendance" if is_tokendance else "platform",
+                    "handoff_required": handoff_required,
+                    "handoff_reason": handoff_reason,
+                    "handoff_keyword": "",
+                    "handoff_draft": handoff_draft,
                     **knowledge.meta(),
                 },
             )
